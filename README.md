@@ -43,6 +43,14 @@ npm run build
 npx wrangler deploy
 ```
 
+照片、影片、語音與 DICOM 的雲端同步需要 Cloudflare R2。`wrangler.jsonc` 已加入 `r2_buckets`，綁定名稱為 `MEDIA`、儲存桶為 `paw-relay-media`。部署前請在同一個 Cloudflare 帳號先啟用 R2，並建立儲存桶：
+
+```bash
+npx wrangler r2 bucket create paw-relay-media
+```
+
+沒有綁定 `MEDIA` 時，`/api/cloud/media` 會回覆尚未綁定 R2，前端改用本機儲存，其他功能不受影響。
+
 本機 Worker 開發可以先套用本機 migration，再啟動：
 
 ```bash
