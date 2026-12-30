@@ -42,8 +42,18 @@ import {
   ATOMIC_VITAL_QUESTIONS,
   CATEGORY_LABELS,
   detectCategories,
+  detectFallbackFollowUpNeed,
+  FALLBACK_DOMAIN_SPECS,
+  FALLBACK_EMERGENCY_QUESTIONS,
+  getFallbackQuestionsForDomains,
+  getFallbackQuestionsForSelection,
+  type FallbackDomainId,
+  type FallbackEmergencyAnswer,
   EMPTY_VITALS,
+  detectTextSelectionContradictions,
   evaluateTriageRuleEngine,
+  toggleExclusiveQuestionOption,
+  toggleExclusiveVitalOption,
   getMultiCategoryQuestions,
   QUICK_SYMPTOM_CHIPS,
   toggleQuickSymptomChip,
@@ -103,12 +113,24 @@ export function TriageView() {
   const [showOtherInput, setShowOtherInput] = useState(false);
 
   const [selectedCategories, setSelectedCategories] = useState<TriageCategory[]>([]);
+  const [manualCategories, setManualCategories] = useState<TriageCategory[]>([]);
   const [mediaPreview, setMediaPreview] = useState<string | null>(null);
   const [mediaNote, setMediaNote] = useState<string>("");
 
   // Multi-select answers + per-question "Other" notes
   const [answers, setAnswers] = useState<Record<string, string[]>>({});
   const [otherSectionNotes, setOtherSectionNotes] = useState<Record<string, string>>({});
+  const [contradictionConfirmations, setContradictionConfirmations] = useState<
+    Record<string, "still_present" | "resolved">
+  >({});
+  const [fallbackAnswers, setFallbackAnswers] = useState<
+    Record<string, FallbackEmergencyAnswer>
+  >({});
+  const [fallbackSelectedDomains, setFallbackSelectedDomains] = useState<FallbackDomainId[]>([]);
+  const [fallbackUnsureDomain, setFallbackUnsureDomain] = useState(false);
+  const [fallbackShowMoreDomains, setFallbackShowMoreDomains] = useState(false);
+  const [fallbackConfirmAllNo, setFallbackConfirmAllNo] = useState(false);
+  const [fallbackIsAboutPet, setFallbackIsAboutPet] = useState<"yes" | "no" | undefined>(undefined);
   const [expandedOtherIds, setExpandedOtherIds] = useState<Record<string, boolean>>({});
 
   const [vitals, setVitals] = useState<VitalSignsSelection>(EMPTY_VITALS);
@@ -127,6 +149,21 @@ export function TriageView() {
   const handoverRequestIdRef = useRef<string | null>(null);
   const prevPetIdRef = useRef<string | null>(activePet?.id ?? null);
   const symptomRef = useRef<HTMLTextAreaElement | null>(null);
+  const aiExtractionInputsRef = useRef<{
+    symptomText: string;
+    otherComplaintNote: string;
+    otherSectionNotesKey: string;
+  } | null>(null);
+  const latestInputsRef = useRef({
+    petId: activePet?.id ?? null,
+    symptomText,
+    otherComplaintNote,
+  });
+  latestInputsRef.current = {
+    petId: activePet?.id ?? null,
+    symptomText,
+    otherComplaintNote,
+  };
 
   const autoCategories = useMemo(() => {
     const combinedText = `${symptomText} ${otherComplaintNote}`.trim();
@@ -206,6 +243,7 @@ export function TriageView() {
       setOtherComplaintNote("");
       setShowOtherInput(false);
       setSelectedCategories([]);
+      setManualCategories([]);
       setAnswers({});
       setOtherSectionNotes({});
       setExpandedOtherIds({});
@@ -214,6 +252,7 @@ export function TriageView() {
       setRrInput("");
       setMediaPreview(null);
       setMediaNote("");
+      aiExtractionInputsRef.current = null;
       setAiExtraction(null);
       setAiFollowUpResponses({});
       setAnalyzingAi(false);
@@ -232,6 +271,7 @@ export function TriageView() {
       setOtherComplaintNote("");
       setShowOtherInput(false);
       setSelectedCategories([]);
+      setManualCategories([]);
       setMediaNote(preset.mediaNote);
       setMediaPreview("preset");
       setAnswers({});
@@ -240,6 +280,7 @@ export function TriageView() {
       setVitals(EMPTY_VITALS);
       setTempInput("");
       setRrInput("");
+      aiExtractionInputsRef.current = null;
       setAiExtraction(null);
       setAiFollowUpResponses({});
       setSummarizingAi(false);
@@ -263,6 +304,8 @@ export function TriageView() {
     setSymptomText(nextText);
     setSelectedChipIds(nextChipIds);
     setSelectedCategories([]);
+    setManualCategories([]);
+    aiExtractionInputsRef.current = null;
     setAiExtraction(null);
     setAiFollowUpResponses({});
     if (chipId === "chip-other") {
@@ -275,31 +318,25 @@ export function TriageView() {
     if (base.includes(cat)) {
       if (base.length <= 1) return;
       setSelectedCategories(base.filter((c) => c !== cat));
+      setManualCategories((prev) => prev.filter((c) => c !== cat));
     } else {
       setSelectedCategories([...base, cat]);
+      setManualCategories((prev) => (prev.includes(cat) ? prev : [...prev, cat]));
     }
   };
 
   const toggleQuestionOption = (qId: string, optValue: string) => {
-    setAnswers((prev) => {
-      const current = prev[qId] || [];
-      const exists = current.includes(optValue);
-      return {
-        ...prev,
-        [qId]: exists ? current.filter((v) => v !== optValue) : [...current, optValue],
-      };
-    });
+    setAnswers((prev) => ({
+      ...prev,
+      [qId]: toggleExclusiveQuestionOption(qId, prev[qId] || [], optValue, activePet),
+    }));
   };
 
   const toggleVitalOption = (key: keyof VitalSignsSelection, optValue: string) => {
-    setVitals((prev) => {
-      const current = prev[key] || [];
-      const exists = current.includes(optValue);
-      return {
-        ...prev,
-        [key]: exists ? current.filter((v) => v !== optValue) : [...current, optValue],
-      };
-    });
+    setVitals((prev) => ({
+      ...prev,
+      [key]: toggleExclusiveVitalOption(key, prev[key] || [], optValue),
+    }));
   };
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -316,8 +353,10 @@ export function TriageView() {
   const handleProceedManual = () => {
     const combined = `${symptomText || ""} ${otherComplaintNote || ""}`.trim();
     const ruleCritical = extractRuleCriticalPrechecks(activePet, combined);
+    aiExtractionInputsRef.current = null;
     setAiExtraction(null);
     setAiFollowUpResponses({});
+    setManualCategories([]);
     if (ruleCritical.categories.length > 0) {
       setSelectedCategories((prev) => {
         const merged = Array.from(
@@ -331,6 +370,13 @@ export function TriageView() {
     }
     setAnswers(ruleCritical.precheckedAnswers);
     setOtherSectionNotes({});
+    setContradictionConfirmations({});
+    setFallbackAnswers({});
+    setFallbackSelectedDomains([]);
+    setFallbackUnsureDomain(false);
+    setFallbackShowMoreDomains(false);
+    setFallbackConfirmAllNo(false);
+    setFallbackIsAboutPet(undefined);
     setVitals({
       ...EMPTY_VITALS,
       ...ruleCritical.precheckedVitals,
@@ -341,17 +387,40 @@ export function TriageView() {
 
   const handleAnalyzeWithAiAndProceed = async () => {
     if (!activePet) return;
+    const submittedPetId = activePet.id;
+    const submittedSymptomText = symptomText;
+    const submittedOtherNote = otherComplaintNote;
     setAnalyzingAi(true);
     try {
       const extraction = await analyzeComplaintWithAi({
         pet: activePet,
-        complaintText: symptomText,
-        otherNote: otherComplaintNote,
+        complaintText: submittedSymptomText,
+        otherNote: submittedOtherNote,
       });
+      if (
+        latestInputsRef.current.petId !== submittedPetId ||
+        latestInputsRef.current.symptomText !== submittedSymptomText ||
+        latestInputsRef.current.otherComplaintNote !== submittedOtherNote
+      ) {
+        return;
+      }
+      aiExtractionInputsRef.current = {
+        symptomText: submittedSymptomText,
+        otherComplaintNote: submittedOtherNote,
+        otherSectionNotesKey: "{}",
+      };
       setAiExtraction(extraction);
       setSelectedCategories(extraction.categories);
+      setManualCategories([]);
       setAnswers(extraction.precheckedAnswers);
       setOtherSectionNotes({});
+      setContradictionConfirmations({});
+      setFallbackAnswers({});
+      setFallbackSelectedDomains([]);
+      setFallbackUnsureDomain(false);
+      setFallbackShowMoreDomains(false);
+      setFallbackConfirmAllNo(false);
+      setFallbackIsAboutPet(undefined);
       setAiFollowUpResponses({});
       setVitals({
         ...EMPTY_VITALS,
@@ -381,7 +450,137 @@ export function TriageView() {
     }
   };
 
-  const handleEvaluate = () => {
+  const activeContradictions = useMemo(() => {
+    if (!activePet) return [];
+    return detectTextSelectionContradictions({
+      pet: activePet,
+      symptomText,
+      otherComplaintNote,
+      otherSectionNotes,
+      allCategories: activeCategories,
+      answers,
+      vitals,
+    });
+  }, [activePet, symptomText, otherComplaintNote, otherSectionNotes, activeCategories, answers, vitals]);
+
+  const otherSectionNotesKey = JSON.stringify(otherSectionNotes);
+  const activeCategoriesKey = activeCategories.join(",");
+
+  useEffect(() => {
+    const snap = aiExtractionInputsRef.current;
+    const matchesCurrentAiInputs =
+      snap !== null &&
+      snap.symptomText === symptomText &&
+      snap.otherComplaintNote === otherComplaintNote &&
+      snap.otherSectionNotesKey === otherSectionNotesKey;
+    if (!matchesCurrentAiInputs) {
+      aiExtractionInputsRef.current = null;
+      setAiExtraction(null);
+      setAiFollowUpResponses({});
+    }
+    setFallbackAnswers({});
+    setFallbackSelectedDomains([]);
+    setFallbackUnsureDomain(false);
+    setFallbackShowMoreDomains(false);
+    setFallbackConfirmAllNo(false);
+    setFallbackIsAboutPet(undefined);
+  }, [symptomText, otherComplaintNote, otherSectionNotesKey]);
+
+  useEffect(() => {
+    setFallbackAnswers({});
+    setFallbackSelectedDomains([]);
+    setFallbackUnsureDomain(false);
+    setFallbackShowMoreDomains(false);
+    setFallbackConfirmAllNo(false);
+    setFallbackIsAboutPet(undefined);
+  }, [activeCategoriesKey]);
+
+
+  const aiOnlyPrecheckedAnswers = (() => {
+    if (!aiExtraction || aiExtraction.source !== "gemini") return undefined;
+    const out: Record<string, string[]> = {};
+    for (const [qId, vals] of Object.entries(aiExtraction.precheckedAnswers || {})) {
+      const rule = new Set(aiExtraction.rulePrecheckedAnswers?.[qId] || []);
+      const kept = (vals || []).filter((v) => !rule.has(v));
+      if (kept.length > 0) out[qId] = kept;
+    }
+    return out;
+  })();
+  const aiOnlyPrecheckedVitals = (() => {
+    if (!aiExtraction || aiExtraction.source !== "gemini") return undefined;
+    const out: Partial<VitalSignsSelection> = {};
+    for (const [key, vals] of Object.entries(aiExtraction.precheckedVitals || {})) {
+      const vitalKey = key as keyof VitalSignsSelection;
+      const rule = new Set(aiExtraction.rulePrecheckedVitals?.[vitalKey] || []);
+      const kept = (vals || []).filter((v) => !rule.has(v));
+      if (kept.length > 0) out[vitalKey] = kept;
+    }
+    return out;
+  })();
+  const categoriesFilledByAi = Boolean(
+    aiExtraction && aiExtraction.source === "gemini" && manualCategories.length === 0
+  );
+
+  const fallbackCheck = useMemo(() => {
+    if (!activePet) {
+      return {
+        triggered: false,
+        layer: "none" as const,
+        unconfirmedClauses: [],
+        detectedDomains: [] as FallbackDomainId[],
+        extraQuestionIds: [] as string[],
+        aiSuggestedQuestionIds: [] as string[],
+      };
+    }
+    const tempVal = tempInput.trim() !== "" ? Number(tempInput) : undefined;
+    const rrVal = rrInput.trim() !== "" ? Number(rrInput) : undefined;
+    return detectFallbackFollowUpNeed({
+      pet: activePet,
+      activeMeds,
+      symptomText: symptomText.trim() || otherComplaintNote.trim() || "",
+      otherComplaintNote: otherComplaintNote.trim() || undefined,
+      otherSectionNotes,
+      category: activeCategories[0] || "general",
+      extraCategories: activeCategories.slice(1),
+      manualCategories,
+      aiPrecheckedAnswers: aiOnlyPrecheckedAnswers,
+      aiPrecheckedVitals: aiOnlyPrecheckedVitals,
+      categoriesFilledByAi,
+      answers,
+      vitals,
+      temperatureC: tempVal,
+      restingRR: rrVal,
+      hasMedia: Boolean(mediaPreview),
+      labValues: latestLabValues,
+      contradictionConfirmations,
+      fallbackAnswers,
+      fallbackSelectedDomains,
+      fallbackUnsureDomain,
+      fallbackIsAboutPet,
+      aiSuggestedFallbackDomains: aiExtraction?.suggestedFallbackDomains,
+      aiSuggestedFallbackQuestionIds: aiExtraction?.suggestedFallbackQuestionIds,
+    });
+  }, [
+    activePet,
+    activeMeds,
+    symptomText,
+    otherComplaintNote,
+    otherSectionNotes,
+    activeCategories,
+    manualCategories,
+    answers,
+    vitals,
+    tempInput,
+    rrInput,
+    mediaPreview,
+    latestLabValues,
+    contradictionConfirmations,
+    aiExtraction,
+  ]);
+
+  const rrInvalid = rrInput.trim() !== "" && Number(rrInput) <= 0;
+
+    const handleEvaluate = () => {
     const tempVal = tempInput.trim() !== "" ? Number(tempInput) : undefined;
     const rrVal = rrInput.trim() !== "" ? Number(rrInput) : undefined;
 
@@ -401,6 +600,10 @@ export function TriageView() {
       otherSectionNotes,
       category: activeCategories[0] || "general",
       extraCategories: activeCategories.slice(1),
+      manualCategories,
+      aiPrecheckedAnswers: aiOnlyPrecheckedAnswers,
+      aiPrecheckedVitals: aiOnlyPrecheckedVitals,
+      categoriesFilledByAi,
       answers,
       vitals,
       temperatureC: tempVal,
@@ -410,6 +613,13 @@ export function TriageView() {
       recentChronicSnapshot,
       includeDemoClinics: isDemoActive,
       labValues: latestLabValues,
+      contradictionConfirmations,
+      fallbackAnswers,
+      fallbackSelectedDomains,
+      fallbackUnsureDomain,
+      fallbackIsAboutPet,
+      aiSuggestedFallbackDomains: aiExtraction?.suggestedFallbackDomains,
+      aiSuggestedFallbackQuestionIds: aiExtraction?.suggestedFallbackQuestionIds,
     });
 
     const enrichedResult: SoapHandover = {
@@ -520,6 +730,7 @@ export function TriageView() {
     setOtherComplaintNote("");
     setShowOtherInput(false);
     setSelectedCategories([]);
+    setManualCategories([]);
     setAnswers({});
     setOtherSectionNotes({});
     setExpandedOtherIds({});
@@ -528,6 +739,7 @@ export function TriageView() {
     setRrInput("");
     setMediaPreview(null);
     setMediaNote("");
+    aiExtractionInputsRef.current = null;
     setAiExtraction(null);
     setAiFollowUpResponses({});
     setSummarizingAi(false);
@@ -652,6 +864,8 @@ export function TriageView() {
                   })
                 );
                 setSelectedCategories([]);
+                setManualCategories([]);
+                aiExtractionInputsRef.current = null;
                 setAiExtraction(null);
                 setAiFollowUpResponses({});
               }}
@@ -718,6 +932,7 @@ export function TriageView() {
                   value={otherComplaintNote}
                   onChange={(e) => {
                     setOtherComplaintNote(e.target.value);
+                    aiExtractionInputsRef.current = null;
                     setAiExtraction(null);
                     setAiFollowUpResponses({});
                   }}
@@ -733,6 +948,7 @@ export function TriageView() {
                   inputRef={symptomRef}
                   onText={(heard) => {
                     setSymptomText((prev) => (prev.trim() ? `${prev.trim()} ${heard}` : heard));
+                    aiExtractionInputsRef.current = null;
                     setAiExtraction(null);
                     setAiFollowUpResponses({});
                   }}
@@ -904,6 +1120,7 @@ export function TriageView() {
                   value={otherComplaintNote}
                   onChange={(e) => {
                     setOtherComplaintNote(e.target.value);
+                    aiExtractionInputsRef.current = null;
                     setAiExtraction(null);
                     setAiFollowUpResponses({});
                   }}
@@ -1238,6 +1455,11 @@ export function TriageView() {
                         placeholder="熟睡正常多 <30 次／分"
                         className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 tabular-nums"
                       />
+                      {rrInvalid && (
+                        <p className="mt-1 text-[11px] font-semibold text-rose-700">
+                          休息呼吸次數不可為 0 或負數，系統不會視為正常；若毛孩疑似無呼吸請立即前往 24H 急診，否則請重新測量或留空。
+                        </p>
+                      )}
                     </div>
                   </div>
                   <div>
@@ -1260,6 +1482,452 @@ export function TriageView() {
               </details>
             </div>
           </section>
+
+          {/* Text vs Selection Contradiction Confirmation Card (never blocks red instructions or submit) */}
+          {activeContradictions.length > 0 && (
+            <section
+              data-testid="contradiction-confirm-card"
+              className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-4 space-y-3"
+            >
+              <div className="text-xs font-bold text-amber-900">
+                請確認主訴與勾選差異（未確認前不會降為綠燈；若符合急診條件可直接送出）
+              </div>
+              {activeContradictions.map((item) => {
+                const choice = contradictionConfirmations[item.id];
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-amber-200 bg-white p-3 space-y-2"
+                  >
+                    <p className="text-xs font-semibold text-slate-900">
+                      您剛才在主訴寫到「{item.ownerLabel}」，現在確定已經沒有了嗎？
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setContradictionConfirmations((prev) => ({
+                            ...prev,
+                            [item.id]: "still_present",
+                          }))
+                        }
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                          choice === "still_present"
+                            ? "bg-rose-600 text-white"
+                            : "border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                        }`}
+                      >
+                        現在還有（依急診規則處理）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setContradictionConfirmations((prev) => ({
+                            ...prev,
+                            [item.id]: "resolved",
+                          }))
+                        }
+                        className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                          choice === "resolved"
+                            ? "bg-amber-600 text-white"
+                            : "border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                        }`}
+                      >
+                        現在已經沒有
+                      </button>
+                    </div>
+                    {choice === "resolved" && (
+                      <p className="text-[11px] text-amber-800">
+                        已記錄您確認目前暫無此狀況；因屬高危警戒徵象，系統將維持至少黃燈並建議先電聯動物醫院，原主訴也會保留在交接單中。
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+
+          {/* Layered Fallback Guidance Card (unrelated / confirm_pet / categorized / vague; never blocks red or submit) */}
+          {fallbackCheck.triggered && fallbackCheck.layer === "unrelated" && (
+            <section
+              data-testid="fallback-unrelated-card"
+              className="rounded-2xl border-2 border-slate-300 bg-slate-50 p-4 space-y-3"
+            >
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-slate-900">
+                  這段內容只有標點或符號，請重新描述毛孩的狀況
+                </div>
+                <p className="text-[11px] text-slate-700 leading-relaxed">
+                  系統看到您輸入的「{fallbackCheck.unconfirmedClauses.slice(0, 2).join("；")}」沒有文字描述，因此不會跳出急症追問。建議先返回重寫毛孩的狀況；若不修改仍直接送出，本次評估只會依您勾選的項目計算，不代表已確認健康。
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="fallback-rewrite-btn"
+                  onClick={() => setStep("input")}
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition"
+                >
+                  ← 返回重寫毛孩狀況
+                </button>
+              </div>
+            </section>
+          )}
+
+          {fallbackCheck.triggered && fallbackCheck.layer === "confirm_pet" && (
+            <section
+              data-testid="fallback-confirm-pet-card"
+              className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3"
+            >
+              <div className="space-y-1">
+                <div className="text-xs font-bold text-amber-950">
+                  這是在描述毛孩的狀況嗎？
+                </div>
+                <p className="text-[11px] text-amber-900 leading-relaxed">
+                  系統無法判斷「{fallbackCheck.unconfirmedClauses.slice(0, 2).join("；")}」是否為毛孩的身體或健康狀況。若未回答直接送出，系統將保守維持至少黃燈。
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  data-testid="fallback-is-pet-yes"
+                  onClick={() => {
+                    setFallbackIsAboutPet("yes");
+                    setFallbackUnsureDomain(false);
+                  }}
+                  className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                    fallbackIsAboutPet === "yes"
+                      ? "bg-amber-700 text-white"
+                      : "border border-amber-400 bg-white text-amber-950 hover:bg-amber-100"
+                  }`}
+                >
+                  是，在描述毛孩
+                </button>
+                <button
+                  type="button"
+                  data-testid="fallback-is-pet-no"
+                  onClick={() => {
+                    setFallbackIsAboutPet("no");
+                    setFallbackSelectedDomains([]);
+                    setFallbackUnsureDomain(false);
+                    setFallbackAnswers({});
+                  }}
+                  className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                    fallbackIsAboutPet === "no"
+                      ? "bg-slate-800 text-white"
+                      : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  不是（與毛孩無關）
+                </button>
+              </div>
+              {fallbackIsAboutPet === "no" && (
+                <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                  <p className="text-[11px] text-slate-700 leading-relaxed">
+                    已了解這段文字與毛孩無關，建議返回重寫毛孩的實際狀況；若不修改仍直接送出，本次評估只會依您勾選的項目計算，不代表已確認健康。
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="fallback-rewrite-btn"
+                    onClick={() => setStep("input")}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition"
+                  >
+                    ← 返回重寫毛孩狀況
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {fallbackCheck.triggered &&
+            (fallbackCheck.layer === "categorized" ||
+              fallbackCheck.layer === "vague" ||
+              (fallbackCheck.layer === "confirm_pet" && fallbackIsAboutPet === "yes")) && (() => {
+              const isCategorized = fallbackCheck.layer === "categorized";
+              const activeDomainSet = new Set<FallbackDomainId>(
+                isCategorized
+                  ? [...fallbackCheck.detectedDomains, ...fallbackSelectedDomains]
+                  : fallbackSelectedDomains
+              );
+              const activeDomains = FALLBACK_DOMAIN_SPECS.map((s) => s.id).filter((id) =>
+                activeDomainSet.has(id)
+              );
+              const activeQuestions = getFallbackQuestionsForSelection(
+                activeDomains,
+                isCategorized ? fallbackCheck.extraQuestionIds : []
+              );
+              const activeDomainLabels = FALLBACK_DOMAIN_SPECS.filter((s) =>
+                activeDomainSet.has(s.id)
+              ).map((s) => s.label);
+              const extraDomains = FALLBACK_DOMAIN_SPECS.filter(
+                (s) => !fallbackCheck.detectedDomains.includes(s.id)
+              );
+              const hasAnyYes = activeQuestions.some((q) => fallbackAnswers[q.id] === "yes");
+
+              const applyAllNo = () => {
+                setFallbackAnswers((prev) => {
+                  const next = { ...prev };
+                  for (const q of activeQuestions) next[q.id] = "no";
+                  return next;
+                });
+                setFallbackConfirmAllNo(false);
+              };
+
+              const toggleDomain = (domainId: FallbackDomainId) => {
+                setFallbackUnsureDomain(false);
+                setFallbackConfirmAllNo(false);
+                setFallbackSelectedDomains((prev) =>
+                  prev.includes(domainId)
+                    ? prev.filter((id) => id !== domainId)
+                    : [...prev, domainId]
+                );
+              };
+
+              return (
+                <section
+                  data-testid="fallback-emergency-card"
+                  data-fallback-layer={fallbackCheck.layer}
+                  className="rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 space-y-3"
+                >
+                  {!isCategorized && (
+                    <div className="space-y-2.5" data-testid="fallback-vague-picker">
+                      <div className="space-y-1">
+                        <div className="text-xs font-bold text-amber-950">
+                          毛孩主要是哪裡怪怪的？（可複選）
+                        </div>
+                        <p className="text-[11px] text-amber-900">
+                          先選最接近的方向，系統只會追問相關的危險徵兆；若說不上來，將保守建議先聯絡動物醫院。
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {FALLBACK_DOMAIN_SPECS.map((d) => {
+                          const selected = fallbackSelectedDomains.includes(d.id);
+                          return (
+                            <button
+                              key={d.id}
+                              type="button"
+                              data-testid={`fallback-domain-${d.id}`}
+                              onClick={() => toggleDomain(d.id)}
+                              className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                                selected
+                                  ? "bg-amber-700 text-white"
+                                  : "border border-amber-300 bg-white text-amber-950 hover:bg-amber-100"
+                              }`}
+                            >
+                              {d.label}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          data-testid="fallback-domain-unsure"
+                          onClick={() => {
+                            setFallbackSelectedDomains([]);
+                            setFallbackUnsureDomain(true);
+                            setFallbackConfirmAllNo(false);
+                          }}
+                          className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                            fallbackUnsureDomain
+                              ? "bg-slate-800 text-white"
+                              : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                          }`}
+                        >
+                          說不上來
+                        </button>
+                      </div>
+                      {(fallbackUnsureDomain || activeQuestions.length === 0) && (
+                        <p className="rounded-xl border border-amber-200 bg-white px-3 py-2 text-[11px] text-amber-900">
+                          {fallbackUnsureDomain
+                            ? "已記錄為「說不上來」，送出後將至少維持黃燈並建議先聯絡動物醫院確認。"
+                            : "請先點選上方的異常方向，或直接選「說不上來」（未選直接送出將至少維持黃燈）。"}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {activeQuestions.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="text-xs font-bold text-amber-950">
+                            請確認{activeDomainLabels.length > 0 ? `「${activeDomainLabels.join("、")}」` : "相關"}危險徵兆（共 {activeQuestions.length} 題）
+                          </div>
+                          <p className="text-[11px] text-amber-900">
+                            任一項選「有」將直接升為紅燈；「不確定」或未答完將至少維持黃燈。
+                          </p>
+                        </div>
+                        <div className="flex flex-col items-end gap-1">
+                          <button
+                            type="button"
+                            data-testid="fallback-all-no"
+                            onClick={() => {
+                              if (hasAnyYes) {
+                                setFallbackConfirmAllNo(true);
+                              } else {
+                                applyAllNo();
+                              }
+                            }}
+                            className="rounded-lg border border-emerald-400 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 transition"
+                          >
+                            以上都沒有
+                          </button>
+                          <span className="text-[10px] text-amber-900">
+                            擔心的症狀不在上面時，請選「不確定」或聯絡動物醫院
+                          </span>
+                        </div>
+                      </div>
+
+                      {fallbackConfirmAllNo && (
+                        <div
+                          data-testid="fallback-all-no-confirm"
+                          className="rounded-xl border border-rose-300 bg-rose-50 p-3 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="text-xs font-semibold text-rose-900">
+                            您剛才已勾選「有」危險徵兆，確定要全部改成「沒有」嗎？
+                          </span>
+                          <div className="flex gap-2">
+                            <button
+                              type="button"
+                              data-testid="fallback-all-no-confirm-yes"
+                              onClick={applyAllNo}
+                              className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700"
+                            >
+                              確定改為以上都沒有
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="fallback-all-no-confirm-cancel"
+                              onClick={() => setFallbackConfirmAllNo(false)}
+                              className="rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-2">
+                        {activeQuestions.map((q, idx) => {
+                          const choice = fallbackAnswers[q.id];
+                          const isAiSuggested = fallbackCheck.aiSuggestedQuestionIds.includes(q.id);
+                          return (
+                            <div
+                              key={q.id}
+                              data-testid={`fallback-q-${q.id}`}
+                              className="rounded-xl border border-amber-200 bg-white p-3 space-y-2"
+                            >
+                              <div className="space-y-1">
+                                <p className="text-xs font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                                  <span>
+                                    {idx + 1}. {q.label}
+                                  </span>
+                                  {isAiSuggested && (
+                                    <span
+                                      data-testid="ai-suggested-badge"
+                                      className="inline-flex items-center rounded-md bg-brand-50 border border-brand-200 px-1.5 py-0.5 text-[10px] font-semibold text-brand-800"
+                                    >
+                                      AI 建議確認
+                                    </span>
+                                  )}
+                                </p>
+                                <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-600">
+                                  {q.examples.map((ex, i) => (
+                                    <li key={i}>{ex}</li>
+                                  ))}
+                                </ul>
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  data-testid={`fallback-${q.id}-yes`}
+                                  onClick={() => {
+                                    setFallbackConfirmAllNo(false);
+                                    setFallbackAnswers((prev) => ({ ...prev, [q.id]: "yes" }));
+                                  }}
+                                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                    choice === "yes"
+                                      ? "bg-rose-600 text-white"
+                                      : "border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100"
+                                  }`}
+                                >
+                                  有
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`fallback-${q.id}-no`}
+                                  onClick={() => {
+                                    setFallbackConfirmAllNo(false);
+                                    setFallbackAnswers((prev) => ({ ...prev, [q.id]: "no" }));
+                                  }}
+                                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                    choice === "no"
+                                      ? "bg-emerald-600 text-white"
+                                      : "border border-slate-300 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                                  }`}
+                                >
+                                  沒有
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`fallback-${q.id}-unsure`}
+                                  onClick={() => {
+                                    setFallbackConfirmAllNo(false);
+                                    setFallbackAnswers((prev) => ({ ...prev, [q.id]: "unsure" }));
+                                  }}
+                                  className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                                    choice === "unsure"
+                                      ? "bg-amber-600 text-white"
+                                      : "border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                                  }`}
+                                >
+                                  不確定
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {isCategorized && extraDomains.length > 0 && (
+                    <div className="pt-1 border-t border-amber-200 space-y-2">
+                      <button
+                        type="button"
+                        data-testid="fallback-expand-more-domains"
+                        onClick={() => setFallbackShowMoreDomains((v) => !v)}
+                        className="text-xs font-semibold text-amber-900 hover:text-amber-950 underline"
+                      >
+                        {fallbackShowMoreDomains ? "收合其他類別" : "＋ 還有其他狀況（展開其他類別）"}
+                      </button>
+                      {fallbackShowMoreDomains && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {extraDomains.map((d) => {
+                            const selected = fallbackSelectedDomains.includes(d.id);
+                            return (
+                              <button
+                                key={d.id}
+                                type="button"
+                                data-testid={`fallback-extra-domain-${d.id}`}
+                                onClick={() => toggleDomain(d.id)}
+                                className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
+                                  selected
+                                    ? "bg-amber-700 text-white"
+                                    : "border border-amber-300 bg-white text-amber-950 hover:bg-amber-100"
+                                }`}
+                              >
+                                {selected ? "✓ " : "＋ "}{d.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
 
           {/* Sticky Action Bar for Easy 1-Tap Submit */}
           <div className="sticky bottom-20 md:bottom-4 z-30 rounded-2xl border border-slate-200/90 bg-white/95 backdrop-blur-md p-3 shadow-elevated flex items-center justify-between gap-2">

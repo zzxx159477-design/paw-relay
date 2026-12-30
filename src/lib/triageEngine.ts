@@ -1,5 +1,48 @@
 import { TAOYUAN_DEMO_CLINICS } from "../data/demoData.ts";
 import { evaluateTriage } from "./triage.ts";
+import {
+  detectAmbiguousEmergencyMentions,
+  detectRound3AmberMentions,
+  analyzeLayeredFallback,
+  FALLBACK_DOMAIN_SPECS,
+  FALLBACK_EMERGENCY_QUESTIONS,
+  findUnconfirmedComplaintClauses,
+  getFallbackQuestionsForDomains,
+  getFallbackQuestionsForSelection,
+  MAX_AI_FALLBACK_DOMAINS,
+  MAX_AI_FALLBACK_QUESTIONS,
+  sanitizeAiFallbackSuggestions,
+  type FallbackDomainId,
+  type FallbackDomainSpec,
+  type FallbackEmergencyAnswer,
+  type FallbackEmergencyQuestion,
+  type FallbackGuidanceLayer,
+  type LayeredFallbackAnalysis,
+  detectCategoriesNegationAware,
+  extractCriticalTextItems,
+  extractRuleCriticalPrechecks,
+  hasAffirmativePattern,
+  hasHeatstrokeEmergencyText,
+  type CriticalTextItem,
+} from "./triageTextRules.ts";
+export type { CriticalTextItem };
+export {
+  analyzeLayeredFallback,
+  FALLBACK_DOMAIN_SPECS,
+  FALLBACK_EMERGENCY_QUESTIONS,
+  findUnconfirmedComplaintClauses,
+  getFallbackQuestionsForDomains,
+  getFallbackQuestionsForSelection,
+  MAX_AI_FALLBACK_DOMAINS,
+  MAX_AI_FALLBACK_QUESTIONS,
+  sanitizeAiFallbackSuggestions,
+  type FallbackDomainId,
+  type FallbackDomainSpec,
+  type FallbackEmergencyAnswer,
+  type FallbackEmergencyQuestion,
+  type FallbackGuidanceLayer,
+  type LayeredFallbackAnalysis,
+};
 import type {
   Medication,
   PetProfile,
@@ -162,6 +205,20 @@ export interface TriageInput {
   otherSectionNotes?: Record<string, string>;
   category: TriageCategory;
   extraCategories?: TriageCategory[];
+  /** Categories explicitly chosen by the owner (excludes AI auto-filled categories). */
+  manualCategories?: TriageCategory[];
+  /**
+   * Answers prechecked by AI (not deterministic rule prechecks).
+   * Used only to decide whether layered fallback is shown. Does not change the scored light by itself.
+   */
+  aiPrecheckedAnswers?: Record<string, string[]>;
+  /** Vitals prechecked by AI (not deterministic rule prechecks). Visibility of fallback only. */
+  aiPrecheckedVitals?: Partial<VitalSignsSelection>;
+  /**
+   * True when the current categories were auto-filled by AI and the owner has not manually changed them.
+   * Used only for fallback visibility.
+   */
+  categoriesFilledByAi?: boolean;
   answers: Record<string, string | string[]>;
   vitals: VitalSignsSelection;
   temperatureC?: number;
@@ -173,6 +230,15 @@ export interface TriageInput {
   eccYesIds?: string[];
   eccToxinIds?: string[];
   labValues?: { code: string; value: number; unit?: string }[];
+  contradictionConfirmations?: Record<string, "still_present" | "resolved">;
+  fallbackAnswers?: Record<string, FallbackEmergencyAnswer>;
+  fallbackSelectedDomains?: FallbackDomainId[];
+  fallbackUnsureDomain?: boolean;
+  fallbackIsAboutPet?: "yes" | "no";
+  aiSuggestedFallbackDomains?: FallbackDomainId[];
+  aiSuggestedFallbackQuestionIds?: string[];
+  /** Internal: skip Step 7 fallback escalation to inspect pure base rule level. */
+  _skipFallback?: boolean;
 }
 
 export const EMPTY_VITALS: VitalSignsSelection = {
@@ -186,13 +252,13 @@ export const EMPTY_VITALS: VitalSignsSelection = {
 export const ATOMIC_VITAL_QUESTIONS: {
   key: keyof VitalSignsSelection;
   label: string;
-  options: { label: string; value: string; risk: number; redFlag?: boolean; catOnlyRedFlag?: boolean }[];
+  options: { label: string; value: string; risk: number; redFlag?: boolean; catOnlyRedFlag?: boolean; isNormal?: boolean }[];
 }[] = [
   {
     key: "mentation",
     label: "意識與精神狀態（可複選）",
     options: [
-      { label: "清醒正常", value: "清醒正常", risk: 0 },
+      { label: "清醒正常", value: "清醒正常", risk: 0, isNormal: true },
       { label: "明顯焦躁不安", value: "明顯焦躁不安", risk: 2 },
       { label: "精神低落／嗜睡", value: "精神低落／嗜睡", risk: 2 },
       { label: "極度虛弱／反應遲鈍", value: "極度虛弱／反應遲鈍", risk: 6, redFlag: true },
@@ -203,7 +269,7 @@ export const ATOMIC_VITAL_QUESTIONS: {
     key: "breathing",
     label: "呼吸狀態（可複選）",
     options: [
-      { label: "呼吸平穩", value: "呼吸平穩", risk: 0 },
+      { label: "呼吸平穩", value: "呼吸平穩", risk: 0, isNormal: true },
       { label: "呼吸變快／起伏變大", value: "呼吸變快／胸腹起伏變大", risk: 4 },
       { label: "張口呼吸", value: "張口呼吸", risk: 5, catOnlyRedFlag: true },
       { label: "明顯呼吸費力／伸頸喘氣", value: "明顯呼吸費力／伸頸喘氣", risk: 10, redFlag: true },
@@ -213,7 +279,7 @@ export const ATOMIC_VITAL_QUESTIONS: {
     key: "mucousMembrane",
     label: "牙齦／黏膜顏色（可複選）",
     options: [
-      { label: "粉紅正常", value: "牙齦粉紅正常", risk: 0 },
+      { label: "粉紅正常", value: "牙齦粉紅正常", risk: 0, isNormal: true },
       { label: "蒼白／發白", value: "牙齦蒼白發白", risk: 9, redFlag: true },
       { label: "發紫／發藍（發紺）", value: "黏膜發紫發紺", risk: 10, redFlag: true },
       { label: "鮮紅充血或泛黃", value: "黏膜異常充血或泛黃", risk: 6 },
@@ -224,7 +290,7 @@ export const ATOMIC_VITAL_QUESTIONS: {
     key: "painResponse",
     label: "疼痛／觸碰反應（可複選）",
     options: [
-      { label: "無明顯異常", value: "無明顯疼痛反應", risk: 0 },
+      { label: "無明顯異常", value: "無明顯疼痛反應", risk: 0, isNormal: true },
       { label: "抗拒觸碰特定部位", value: "抗拒觸碰特定部位", risk: 2 },
       { label: "低鳴／弓背保護腹部", value: "低鳴／弓背保護", risk: 4 },
       { label: "持續哀嚎／劇烈痛苦", value: "持續劇烈哀嚎痛苦", risk: 8, redFlag: true },
@@ -234,7 +300,7 @@ export const ATOMIC_VITAL_QUESTIONS: {
     key: "appetite",
     label: "食慾與飲水（可複選）",
     options: [
-      { label: "正常", value: "食慾飲水正常", risk: 0 },
+      { label: "正常", value: "食慾飲水正常", risk: 0, isNormal: true },
       { label: "食慾減少", value: "食慾減少", risk: 1 },
       { label: "完全拒食／不喝水", value: "完全拒食或不喝水", risk: 3 },
       { label: "尚未到餵食時間", value: "尚未觀察進食", risk: 0 },
@@ -323,65 +389,7 @@ export const CATEGORY_LABELS: Record<TriageCategory, string> = {
 };
 
 export function detectCategories(text: string): TriageCategory[] {
-  const lower = text.toLowerCase();
-  const matched: TriageCategory[] = [];
-  if (
-    /車禍|车祸|被車撞|被车撞|擦撞|汽車|汽车|機車|机车|墜樓|坠楼|高處墜落|高处坠落|高處摔|高处摔|高處掉|高处掉|(?:從|从)[^，。！？、；]{0,6}(?:陽台|阳台|樓上|楼上|窗戶|窗户|窗台|窗邊|窗边|頂樓|顶楼|屋頂|屋顶|高處|高处|高樓|高楼|樓梯|楼梯|貓跳台|猫跳台|\d+[樓楼]|[二三四五六七八九十兩两][樓楼])[^，。！？、；]{0,4}(?:掉|摔|跌|墜|坠)|(?:陽台|阳台|樓上|楼上|窗戶|窗户|窗台|窗邊|窗边|頂樓|顶楼|屋頂|屋顶|高處|高处|高樓|高楼|貓跳台|猫跳台|\d+[樓楼]|[二三四五六七八九十兩两][樓楼])[^。！？；]{0,8}(?:掉下|摔下|跌下|跌落|摔落|墜落|坠落)|摔下[樓楼]|掉下[樓楼]|跌下[樓楼]|撞到車|撞到车|咬傷|咬伤|骨折|大傷口|大伤口|燙傷|烫伤|燒傷|烧伤|壓傷|压伤|外傷|外伤/.test(
-      lower
-    )
-  ) {
-    matched.push("trauma");
-  }
-  if (
-    /癱瘓|癱|後腳|後肢|前腳|前肢|(?:後腿|前腿)[^，。！？、；]{0,6}(?:無力|沒力|使不上力|站不起|撐不起|拖|癱|軟|不能動|動不了|不會動|不負重|抬不起|跛|瘸)|拖腳|拖著走|用拖的|拖行|無法站|站不起|站不穩|跛|瘸|不能走|走不動|軟腳|腿軟|脊椎|背痛/.test(
-      lower
-    )
-  ) {
-    matched.push("paralysis_gait");
-  }
-  if (
-    /抽搐|抽動|癲癇|發作|昏倒|昏厥|昏迷|昏過去|暈倒|暈過去|叫不醒|失去意識|沒意識|意識喪失|歪頭|斜頸|眼球震顫|眼震|轉圈|呆滯|抽筋|無力搖晃|搖晃/.test(
-      lower
-    )
-  ) {
-    matched.push("seizure_neuro");
-  }
-  if (/喘|呼吸|張口|舌頭發紫|發紺|發紫|胸腹|窒息|嗆到|咳不停|呼吸音|哮鳴/.test(lower)) {
-    matched.push("respiratory");
-  }
-  if (/吐血|咳血|咖啡渣|血便|黑便|柏油|大出血|流血|出血|流鼻血|血塊|瘀斑|瘀血/.test(lower)) {
-    matched.push("hematemesis_bleeding");
-  }
-  if (
-    /異物|异物|吞了|吞入|吞下|吃進|吃进|咬斷|咬断|釣魚線|钓鱼线|魚線|鱼线|牙線|牙线|耳機線|耳机线|充電線|充电线|電線|电线|毛線|毛线|縫衣線|缝衣线|縫線|缝线|線頭|线头|線狀|线状|髮圈|发圈|橡皮筋|繩|绳|玩具|布塊|布块|襪子|袜子|塑膠|塑料|骨頭|骨头|魚刺|鱼刺|針|针|玻璃|電池|电池|磁鐵|磁铁|卡喉|噎到/.test(
-      lower
-    )
-  ) {
-    matched.push("foreign_body");
-  }
-  if (
-    /百合|巧克力|葡萄|藥|药|止痛|普拿疼|布洛芬|退燒|退烧|感冒|安眠|殺蟲|杀虫|誤食|误食|清潔劑|清洁剂|中毒|洋蔥|洋葱|大蒜|木糖醇|防凍液|防冻液|老鼠藥|老鼠药|農藥|农药|精油|咖啡|葡萄乾|葡萄干/.test(
-      lower
-    )
-  ) {
-    matched.push("toxin");
-  }
-  if (/尿|砂盆|蹲|血尿|滴尿|膀胱|憋尿/.test(lower)) {
-    matched.push("urinary");
-  }
-  if (/眼|瞳孔|失明|看不見|撞到東西|角膜|眼白|睜不開|流淚|瞇眼|白濁|眼球/.test(lower)) {
-    matched.push("eye");
-  }
-  if (/生產|難產|分娩|懷孕|陰部|流膿|子宮|乳腺/.test(lower)) {
-    matched.push("reproductive");
-  }
-  if (/臉腫|眼皮腫|臉.{0,8}腫|眼皮.{0,8}腫|嘴唇.{0,6}腫|腫成|水腫|過敏|蕁麻疹|腫起來|紅疹|腫塊|化膿|蜂螫|蚊蟲咬/.test(lower)) {
-    matched.push("derm_allergy");
-  }
-  if (/吐|嘔|乾嘔|拉肚子|軟便|偏軟.{0,4}便|稀便|拉稀|水便|腹瀉|水瀉|脹氣|肚子大|肚子脹|腹脹/.test(lower)) {
-    matched.push("gi_distress");
-  }
-  return matched.length ? matched : ["general"];
+  return detectCategoriesNegationAware(text) as TriageCategory[];
 }
 
 export function detectCategory(text: string): TriageCategory {
@@ -415,6 +423,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
       { label: "6–24 小時", value: "6–24 小時", riskWeight: 3 },
       { label: "超過 24 小時", value: "超過 24 小時", riskWeight: 3 },
       { label: "不確定開始時間", value: "開始時間不確定", riskWeight: 2 },
+      { label: "無此狀況（目前無症狀）", value: "無此狀況", riskWeight: 0 },
     ],
   };
 
@@ -430,6 +439,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "遭其他動物咬傷胸腹部或頸部", value: "胸腹／頸部咬傷", riskWeight: 9 },
             { label: "四肢外傷、跛行或懷疑骨折／脫臼", value: "肢體外傷或疑似骨折", riskWeight: 7 },
             { label: "表層小擦傷或抓傷", value: "表層輕微外傷", riskWeight: 1 },
+            { label: "無此狀況（無外傷或撞擊）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -455,6 +465,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "雙後肢無力、拖行或完全癱瘓", value: "雙後肢無力或癱瘓", riskWeight: 8 },
             { label: "四肢皆無力或完全無法起身", value: "四肢癱瘓無法起身", riskWeight: 10 },
             { label: "走路搖晃但四肢仍可交替站立", value: "步態不穩但尚可站立", riskWeight: 5 },
+            { label: "無此狀況（四肢行走正常）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -464,6 +475,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "突然發生（數分鐘至數小時內）", value: "急性突發", riskWeight: 5 },
             { label: "漸進惡化（數天至數週）", value: "漸進惡化", riskWeight: 2 },
             { label: "不確定（剛回家才發現）", value: "發生速度不明", riskWeight: 4 },
+            { label: "無此狀況（無異常發生）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -497,6 +509,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "單次短暫抽搐（<3 分鐘）已停止", value: "單次短暫抽搐已停止", riskWeight: 4 },
             { label: "歪頭、眼球快速左右跳動或原地轉圈", value: "前庭症狀（歪頭／眼震／轉圈）", riskWeight: 5 },
             { label: "突然暈倒或走路搖晃（無抽搐）", value: "突發昏厥或步態搖晃", riskWeight: 7 },
+            { label: "無此狀況（無抽搐或神經異常）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -545,6 +558,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "嘔吐物呈深褐色咖啡渣樣", value: "嘔吐物呈咖啡渣樣", riskWeight: 8 },
             { label: "糞便帶鮮血或呈現瀝青樣全黑便", value: "鮮血便或瀝青樣黑便", riskWeight: 7 },
             { label: "口腔、鼻腔或皮膚出現出血／瘀斑", value: "鼻腔／口腔／體表出血", riskWeight: 7 },
+            { label: "無此狀況（無出血）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -554,6 +568,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "僅偶爾少量血絲（1 次）", value: "單次少量血絲", riskWeight: 2 },
             { label: "反覆出現 2 次以上或有血塊", value: "反覆出血或含血塊", riskWeight: 7 },
             { label: "大量鮮血或持續流血無法止住", value: "大量或持續性出血", riskWeight: 10 },
+            { label: "無此狀況（無出血）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -579,6 +594,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "線狀物（縫衣線、毛線、髮圈、塑膠繩）", value: "線狀異物", riskWeight: 8 },
             { label: "電池、磁鐵、硬幣或化學包", value: "電池／磁鐵／腐蝕性異物", riskWeight: 10 },
             { label: "布料、玩具塊、果核或其他鈍物", value: "一般固體異物", riskWeight: 5 },
+            { label: "無此狀況（無異物吞食）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -588,6 +604,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "是，不斷用爪抓嘴、反覆作嘔或大量流口水", value: "明顯卡喉／無法吞嚥", riskWeight: 9 },
             { label: "偶爾嘔吐但未見卡喉", value: "偶爾嘔吐無卡喉", riskWeight: 4 },
             { label: "目前外觀尚無異常", value: "暫無明顯外顯症狀", riskWeight: 1 },
+            { label: "無此狀況（吞嚥正常無卡喉）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         durationQ,
@@ -604,6 +621,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "黑巧克力、葡萄／葡萄乾、木糖醇、洋蔥大蒜", value: "高風險食物暴露", riskWeight: 8 },
             { label: "毒蛇、蟾蜍或毒蜂螫咬", value: "毒蛇／蟾蜍／毒蟲暴露", riskWeight: 10 },
             { label: "不明物質（成分無法確認）", value: "不明物質暴露", riskWeight: 6 },
+            { label: "無此狀況（未接觸毒物或危險食物）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -614,6 +632,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "2–6 小時", value: "暴露後 2–6 小時", riskWeight: 3 },
             { label: "超過 6 小時", value: "暴露超過 6 小時", riskWeight: 3 },
             { label: "不確定時間", value: "暴露時間不明", riskWeight: 4 },
+            { label: "無此狀況（無暴露）", value: "無此狀況", riskWeight: 0 },
           ],
         },
       ];
@@ -628,6 +647,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "僅滴出數滴或極小尿塊", value: "僅滴出極少量尿液", riskWeight: 7 },
             { label: "次數變多但每次仍有尿量", value: "頻尿但有尿排出", riskWeight: 3 },
             { label: "多寵家庭不確定有無排尿", value: "不確定是否排尿", riskWeight: 5 },
+            { label: "無此狀況（排尿量正常）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         {
@@ -652,6 +672,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "眼球混濁發白、瞳孔異常放大或突然撞東西", value: "角膜混濁／瞳孔異常／失明", riskWeight: 9 },
             { label: "緊閉睜不開、劇烈瞇眼或眼白劇紅", value: "劇烈瞇眼睜不開／眼白紅腫", riskWeight: 6 },
             { label: "輕微流淚或分泌物，仍可正常睜眼", value: "輕微流淚可正常睜眼", riskWeight: 1 },
+            { label: "無此狀況（眼睛外觀正常）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         durationQ,
@@ -699,6 +720,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "用力陣痛超過 30 分鐘仍無胎兒產出，或產出間距超過 2 小時", value: "疑似難產警戒", riskWeight: 10 },
             { label: "未絕育母犬／母貓陰部流出膿樣、血樣或惡臭分泌物", value: "陰部異常膿血分泌物", riskWeight: 8 },
             { label: "乳腺紅腫熱痛", value: "乳腺局部紅腫", riskWeight: 4 },
+            { label: "無此狀況（無生殖或生產異常）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         durationQ,
@@ -713,6 +735,7 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
             { label: "臉部、嘴唇、眼皮急速腫脹，或全身冒出大量膨疹", value: "急性臉部腫脹／全身蕁麻疹", riskWeight: 7 },
             { label: "局部小範圍紅疹、抓癢或局部腫塊", value: "局部皮膚紅疹／腫塊", riskWeight: 2 },
             { label: "傷口化膿滲液或明顯異味", value: "局部化膿滲液", riskWeight: 4 },
+            { label: "無此狀況（無紅腫過敏）", value: "無此狀況", riskWeight: 0 },
           ],
         },
         durationQ,
@@ -746,6 +769,312 @@ export function getDynamicQuestions(category: TriageCategory, pet: PetProfile): 
   }
 }
 
+const NORMAL_QUESTION_OPTION_VALUES = new Set<string>([
+  "無此狀況",
+  "無活動性出血",
+  "尿色正常",
+  "休息時起伏平順",
+  "無呼吸雜音",
+  "已恢復清醒",
+  "肢端溫暖色澤正常",
+  "排尿正常",
+  "無相關用藥或暴露史",
+  "可正常喝水未吐",
+  "腹部外觀正常",
+]);
+
+export function isNormalQuestionOptionValue(optionValue: string): boolean {
+  return NORMAL_QUESTION_OPTION_VALUES.has(optionValue);
+}
+
+export function isNormalVitalOptionValue(
+  key: keyof VitalSignsSelection,
+  optionValue: string
+): boolean {
+  const vq = ATOMIC_VITAL_QUESTIONS.find((q) => q.key === key);
+  const opt = vq?.options.find((o) => o.value === optionValue);
+  return Boolean(opt?.isNormal);
+}
+
+export function toggleExclusiveQuestionOption(
+  _questionId: string,
+  current: string[],
+  optionValue: string,
+  _pet?: PetProfile
+): string[] {
+  if (current.includes(optionValue)) {
+    return current.filter((v) => v !== optionValue);
+  }
+  if (isNormalQuestionOptionValue(optionValue)) {
+    return [optionValue];
+  }
+  return [...current.filter((v) => !isNormalQuestionOptionValue(v)), optionValue];
+}
+
+export function toggleExclusiveVitalOption(
+  key: keyof VitalSignsSelection,
+  current: string[],
+  optionValue: string
+): string[] {
+  if (current.includes(optionValue)) {
+    return current.filter((v) => v !== optionValue);
+  }
+  if (isNormalVitalOptionValue(key, optionValue)) {
+    return [optionValue];
+  }
+  return [...current.filter((v) => !isNormalVitalOptionValue(key, v)), optionValue];
+}
+
+export function detectTextSelectionContradictions(input: {
+  pet: PetProfile;
+  symptomText: string;
+  otherComplaintNote?: string;
+  otherSectionNotes?: Record<string, string>;
+  allCategories: TriageCategory[];
+  answers: Record<string, string | string[]>;
+  vitals: VitalSignsSelection;
+}): CriticalTextItem[] {
+  const freeText = [
+    input.symptomText || "",
+    input.otherComplaintNote || "",
+    ...Object.values(input.otherSectionNotes || {}),
+  ]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(" ");
+
+  const items = extractCriticalTextItems(input.pet, freeText);
+  if (items.length === 0) return [];
+
+  const questions = getMultiCategoryQuestions(input.allCategories, input.pet);
+  const contradictions: CriticalTextItem[] = [];
+
+  for (const item of items) {
+    let covered = false;
+
+    if (item.vitalKey) {
+      const picked = asList(input.vitals[item.vitalKey]);
+      const vq = ATOMIC_VITAL_QUESTIONS.find((q) => q.key === item.vitalKey);
+      if (picked.includes(item.expectedValue)) {
+        covered = true;
+      } else if (vq) {
+        covered = picked.some((val) => {
+          const opt = vq.options.find((o) => o.value === val);
+          return Boolean(opt?.redFlag || (opt?.catOnlyRedFlag && input.pet.species === "cat"));
+        });
+      }
+    } else if (item.questionId) {
+      if (input.allCategories.includes(item.category as TriageCategory)) {
+        const picked = asList(input.answers[item.questionId]);
+        const q = questions.find((itemQ) => itemQ.id === item.questionId);
+        if (picked.includes(item.expectedValue)) {
+          covered = true;
+        } else if (q) {
+          covered = picked.some((val) => {
+            const opt = q.options.find((o) => o.value === val);
+            return Boolean(opt && opt.riskWeight >= 8);
+          });
+        }
+      }
+    }
+
+    if (!covered) {
+      contradictions.push(item);
+    }
+  }
+
+  return contradictions;
+}
+
+interface ResolvedFallbackGuidance extends LayeredFallbackAnalysis {
+  aiSuggestedQuestionIds: string[];
+}
+
+/**
+ * Computes categories eligible for layered fallback domain mapping:
+ * ONLY deterministic rule-detected categories from freeText plus owner manually-selected categories.
+ * AI auto-filled `input.category` / `input.extraCategories` are excluded so vague / confirm_pet
+ * complaints are never forced into categorized whole-domain questions by AI category guesses.
+ */
+function getRuleAndManualFallbackCategories(
+  pet: Pick<PetProfile, "species">,
+  freeText: string,
+  manualCategories: readonly TriageCategory[] = []
+): TriageCategory[] {
+  const ruleCats = detectCategories(freeText);
+  const ruleCriticalCats = extractRuleCriticalPrechecks(pet, freeText).categories as TriageCategory[];
+  const merged = Array.from(
+    new Set<TriageCategory>([
+      ...ruleCats.filter((c) => c !== "general"),
+      ...ruleCriticalCats.filter((c) => c !== "general"),
+      ...manualCategories.filter((c) => c !== "general"),
+    ])
+  );
+  return merged.length > 0 ? merged : ["general"];
+}
+
+/**
+ * Monotonic merge of AI fallback suggestions into deterministic layered fallback analysis.
+ * INVARIANTS:
+ * - AI can ONLY add specific single questions (`suggestedFallbackQuestionIds`); `suggestedFallbackDomains`
+ *   NEVER expands into whole-domain questions.
+ * - Re-enforces strict whitelist, deduplication, and hard cap of MAX_AI_FALLBACK_QUESTIONS (3)
+ *   NEWLY ADDED questions, preserving AI's input array order before truncation.
+ * - Rule-selected questions are NEVER removed and do NOT count toward the 3-question AI addition cap.
+ * - NEVER alters "none" or pure-punctuation "unrelated".
+ * - NEVER cancels fallback, never answers on the owner's behalf, never downgrades.
+ * - When rule layer is "confirm_pet" or "vague" and AI provides >= 1 valid question ID, promotes to
+ *   "categorized" showing ONLY those specific AI questions (`detectedDomains` stays `[]`).
+ * - When rule layer is "categorized", preserves all rule domains & rule questions and appends up to
+ *   MAX_AI_FALLBACK_QUESTIONS newly added AI question IDs.
+ * - When AI question suggestions are empty/invalid (even if domains are provided), preserves rule
+ *   layer and selections 100%.
+ */
+function resolveFallbackGuidanceWithAi(
+  base: LayeredFallbackAnalysis,
+  rawAiDomains: unknown,
+  rawAiQuestionIds: unknown
+): ResolvedFallbackGuidance {
+  if (base.layer === "none" || base.layer === "unrelated") {
+    return { ...base, aiSuggestedQuestionIds: [] };
+  }
+
+  const ruleQuestionIds = new Set(
+    base.layer === "categorized"
+      ? getFallbackQuestionsForSelection(base.detectedDomains, base.extraQuestionIds).map((q) => q.id)
+      : []
+  );
+
+  const { suggestedFallbackQuestionIds: aiAddedQuestionIds } = sanitizeAiFallbackSuggestions(
+    rawAiDomains,
+    rawAiQuestionIds,
+    ruleQuestionIds
+  );
+
+  if (aiAddedQuestionIds.length === 0) {
+    return { ...base, aiSuggestedQuestionIds: [] };
+  }
+
+  if (base.layer === "confirm_pet" || base.layer === "vague") {
+    return {
+      layer: "categorized",
+      unconfirmedClauses: base.unconfirmedClauses,
+      detectedDomains: [],
+      extraQuestionIds: [...aiAddedQuestionIds],
+      aiSuggestedQuestionIds: [...aiAddedQuestionIds],
+    };
+  }
+
+  // base.layer === "categorized": preserve ALL rule domains & rule questions, append AI single questions
+  return {
+    layer: "categorized",
+    unconfirmedClauses: base.unconfirmedClauses,
+    detectedDomains: [...base.detectedDomains],
+    extraQuestionIds: [...base.extraQuestionIds, ...aiAddedQuestionIds],
+    aiSuggestedQuestionIds: [...aiAddedQuestionIds],
+  };
+}
+
+
+function stripAiOnlySelections(
+  answers: Record<string, string | string[]>,
+  vitals: VitalSignsSelection,
+  aiAnswers: Record<string, string[]> | undefined,
+  aiVitals: Partial<VitalSignsSelection> | undefined,
+  ruleAnswers: Record<string, string[]>,
+  ruleVitals: Partial<VitalSignsSelection>
+): { answers: Record<string, string | string[]>; vitals: VitalSignsSelection } {
+  const nextAnswers: Record<string, string | string[]> = { ...answers };
+  if (aiAnswers) {
+    for (const [qId, vals] of Object.entries(aiAnswers)) {
+      const ruleSet = new Set(ruleAnswers[qId] || []);
+      const remove = new Set((vals || []).filter((v) => !ruleSet.has(v)));
+      if (remove.size === 0) continue;
+      nextAnswers[qId] = asList(nextAnswers[qId]).filter((v) => !remove.has(v));
+    }
+  }
+  const nextVitals: VitalSignsSelection = {
+    mentation: [...(vitals.mentation || [])],
+    breathing: [...(vitals.breathing || [])],
+    mucousMembrane: [...(vitals.mucousMembrane || [])],
+    painResponse: [...(vitals.painResponse || [])],
+    appetite: [...(vitals.appetite || [])],
+  };
+  if (aiVitals) {
+    for (const key of Object.keys(nextVitals) as (keyof VitalSignsSelection)[]) {
+      const ruleSet = new Set(ruleVitals[key] || []);
+      const remove = new Set((aiVitals[key] || []).filter((v) => !ruleSet.has(v)));
+      if (remove.size === 0) continue;
+      nextVitals[key] = (nextVitals[key] || []).filter((v) => !remove.has(v));
+    }
+  }
+  return { answers: nextAnswers, vitals: nextVitals };
+}
+
+function fallbackLevelAllowsGuidance(
+  level: TriageLevel,
+  hasSupplementText: boolean,
+  categories: readonly TriageCategory[]
+): boolean {
+  return level === "green" || (level === "amber" && (hasSupplementText || categories.includes("other")));
+}
+
+/**
+ * Fallback visibility only.
+ * If AI prechecks or AI-filled categories made the pre-fallback result amber and hid fallback,
+ * restore fallback when removing those AI effects would have shown it, unless the current result is red.
+ * Rule prechecks and owner manual selections are kept in the counterfactual.
+ */
+function shouldKeepFallbackDespiteAi(
+  input: TriageInput,
+  currentLevel: TriageLevel,
+  currentlyEligible: boolean
+): boolean {
+  if (currentlyEligible || currentLevel === "red") return currentlyEligible;
+  const aiAnswers = input.aiPrecheckedAnswers;
+  const aiVitals = input.aiPrecheckedVitals;
+  const aiCategories = Boolean(input.categoriesFilledByAi) && (input.manualCategories || []).length === 0;
+  const hasAiAnswers = Boolean(aiAnswers && Object.values(aiAnswers).some((v) => (v || []).length > 0));
+  const hasAiVitals = Boolean(aiVitals && Object.values(aiVitals).some((v) => (v || []).length > 0));
+  if (!aiCategories && !hasAiAnswers && !hasAiVitals) return false;
+
+  const extraOtherLines = [
+    (input.otherComplaintNote || "").trim(),
+    ...Object.values(input.otherSectionNotes || {}).map((s) => s.trim()),
+  ].filter(Boolean);
+  const freeText = [input.symptomText || "", ...extraOtherLines].filter(Boolean).join(" ");
+  const ruleCritical = extractRuleCriticalPrechecks(input.pet, freeText);
+  const stripped = stripAiOnlySelections(
+    input.answers || {},
+    input.vitals || EMPTY_VITALS,
+    aiAnswers,
+    aiVitals,
+    ruleCritical.precheckedAnswers || {},
+    ruleCritical.precheckedVitals || {}
+  );
+  const ruleCats = getRuleAndManualFallbackCategories(input.pet, freeText, input.manualCategories);
+  const counterfactual = evaluateTriageRuleEngine({
+    ...input,
+    answers: stripped.answers,
+    vitals: stripped.vitals,
+    category: aiCategories ? (ruleCats[0] || "general") : input.category,
+    extraCategories: aiCategories ? ruleCats.slice(1) : input.extraCategories,
+    includeDemoClinics: false,
+    _skipFallback: true,
+    aiPrecheckedAnswers: undefined,
+    aiPrecheckedVitals: undefined,
+    categoriesFilledByAi: false,
+  });
+  const cfCategories = aiCategories
+    ? ruleCats
+    : Array.from(new Set<TriageCategory>([input.category, ...(input.extraCategories || [])]));
+  return fallbackLevelAllowsGuidance(
+    counterfactual.level,
+    extraOtherLines.length > 0,
+    cfCategories
+  );
+}
+
 export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
   const {
     pet,
@@ -755,6 +1084,7 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     otherSectionNotes = {},
     category,
     extraCategories = [],
+    manualCategories = [],
     answers,
     vitals,
     temperatureC,
@@ -766,6 +1096,14 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     eccYesIds = [],
     eccToxinIds = [],
     labValues = [],
+    contradictionConfirmations = {},
+    fallbackAnswers = {},
+    fallbackSelectedDomains = [],
+    fallbackUnsureDomain = false,
+    fallbackIsAboutPet,
+    aiSuggestedFallbackDomains,
+    aiSuggestedFallbackQuestionIds,
+    _skipFallback = false,
   } = input;
 
   const allCategories = Array.from(new Set<TriageCategory>([category, ...extraCategories]));
@@ -801,7 +1139,11 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     }
   }
   if (typeof restingRR === "number" && !Number.isNaN(restingRR)) {
-    if (restingRR >= 45) {
+    if (restingRR <= 0) {
+      hardRedFlag = true;
+      score += 8;
+      triggerReasons.push(`休息呼吸次數輸入無效（${restingRR} 次／分）：不可視為正常呼吸，請重新測量確認；若毛孩疑似無呼吸請立即前往 24H 急診`);
+    } else if (restingRR >= 45) {
       hardRedFlag = true;
       score += 8;
       triggerReasons.push(`休息呼吸次數過快紅燈：${restingRR} 次／分（正常熟睡通常 <30 次／分）`);
@@ -829,21 +1171,23 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     }
   }
 
-  // 3. Syndrome-specific clinical guardrails & safe first-aid rules
+  // 3. Syndrome-specific clinical guardrails & safe first-aid rules (negation-aware on free text)
   const extraOtherLines = [
     otherComplaintNote.trim(),
     ...Object.values(otherSectionNotes).map((s) => s.trim()),
   ].filter(Boolean);
 
-  const combinedText = [
-    symptomText,
-    ...extraOtherLines,
+  const freeText = [symptomText, ...extraOtherLines].filter(Boolean).join(" ");
+  const selectedText = [
     ...Object.values(answers).flatMap((v) => asList(v)),
     ...Object.values(vitals).flatMap((v) => asList(v)),
   ].join(" ");
 
-  if (allCategories.includes("trauma") || /車禍|被車撞|擦撞|墜樓|重物壓傷/.test(combinedText)) {
-    if (/車禍|被車撞|擦撞|墜樓|高能量|重物壓傷/.test(combinedText)) {
+  const hasSignal = (pattern: RegExp, intrinsicAbsence = false) =>
+    pattern.test(selectedText) || hasAffirmativePattern(pattern, freeText, intrinsicAbsence);
+
+  if (allCategories.includes("trauma") || hasSignal(/車禍|车祸|車貨|被(?:車|車子|汽車|機車)撞|撞飛|擦撞|墜樓|坠楼|重物壓傷/)) {
+    if (hasSignal(/車禍|车祸|車貨|被(?:車|車子|汽車|機車)撞|撞飛|擦撞|墜樓|坠楼|高能量|重物壓傷/)) {
       hardRedFlag = true;
       triggerReasons.push("高能量創傷紅燈：車禍撞擊或高處墜落即使外表無明顯大傷口，仍可能存在看不見的深層胸腹或頭部受傷風險，須立即由獸醫師檢查");
     }
@@ -852,9 +1196,9 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
   }
 
   if (allCategories.includes("paralysis_gait")) {
-    if (/雙後肢無力或癱瘓|四肢癱瘓|肢端冰冷/.test(combinedText)) {
+    if (hasSignal(/雙後肢無力或癱瘓|四肢癱瘓|肢端冰冷/)) {
       hardRedFlag = true;
-      if (pet.species === "cat" && /肢端冰冷/.test(combinedText)) {
+      if (pet.species === "cat" && hasSignal(/肢端冰冷/)) {
         triggerReasons.push("貓咪高危紅燈：突發後肢癱瘓合併肢端冰冷／蒼白發紫，須立即急診評估周邊循環與止痛");
       }
       firstAidWarnings.push("移動時請以平穩硬板或雙手托住胸腹與臀部，盡量減少脊椎彎折與劇烈晃動。");
@@ -863,7 +1207,7 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
   }
 
   if (allCategories.includes("hematemesis_bleeding")) {
-    if (/吐血|咖啡渣|大量|持續|反覆出血/.test(combinedText)) {
+    if (hasSignal(/吐血|咖啡渣|大量|持續|反覆出血|流血不止|血一直流|血流(?:了)?一地|滿地(?:都是)?血/)) {
       hardRedFlag = true;
       firstAidWarnings.push("請先暫停餵食與飲水，切勿自行催吐或餵食牛奶與任何未經醫師指示之藥物。");
       firstAidWarnings.push("請拍照留存嘔吐物或血便色澤與估算量，到院時提供獸醫師參考。");
@@ -871,13 +1215,13 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
   }
 
   if (allCategories.includes("foreign_body")) {
-    if (/尖銳|線狀|電池|磁鐵|卡喉/.test(combinedText)) {
+    if (hasSignal(/尖銳|線狀|電池|磁鐵|卡喉|卡在喉嚨|異物哽塞|哽塞|無法吞口水/)) {
       hardRedFlag = true;
       firstAidWarnings.push("切勿自行催吐或拉扯露出口腔／肛門的線狀物，避免造成食道或腸道嚴重撕裂。");
     }
   }
 
-  if (allCategories.includes("urinary") && pet.species === "cat" && pet.sex === "male" && /完全無尿|僅滴出/.test(combinedText)) {
+  if (allCategories.includes("urinary") && pet.species === "cat" && pet.sex === "male" && hasSignal(/完全無尿|僅滴出|尿不出|排不出尿/, true)) {
     hardRedFlag = true;
     triggerReasons.push("公貓高危紅燈：反覆排尿困難且無尿或僅滴出數滴");
   }
@@ -890,20 +1234,72 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     firstAidWarnings.push("請立即配戴頭套防止抓揉眼睛，切勿自行點用先前殘留或未經本次醫師開立之眼藥水。");
   }
 
-  if (allCategories.includes("respiratory") || /張口呼吸|呼吸費力|發紺/.test(combinedText)) {
+  if (allCategories.includes("respiratory") || hasSignal(/張口呼吸|呼吸費力|發紺/)) {
     firstAidWarnings.push("運送途中保持安靜涼爽通風、避免壓迫頸胸，出發前請先電聯確認急診室備有氧氣照護。");
+  }
+
+  if (hasHeatstrokeEmergencyText(freeText)) {
+    hardRedFlag = true;
+    score += 8;
+    triggerReasons.push("高溫環境／體溫過高紅燈警戒：高溫暴露合併喘氣、虛弱或體溫異常偏高，須立即降溫並前往 24H 急診");
+    firstAidWarnings.push("請立即移至陰涼通風處，以常溫微涼濕毛巾擦拭腳墊與腹部（切勿使用冰水或冰塊直接冰敷），並儘速前往急診。");
+  }
+
+  // 3b. Final text-vs-selection contradiction check & ambiguous emergency escalation
+  const textContradictions = detectTextSelectionContradictions({
+    pet,
+    symptomText,
+    otherComplaintNote,
+    otherSectionNotes,
+    allCategories,
+    answers,
+    vitals,
+  });
+  const contradictionRecords: string[] = [];
+  for (const item of textContradictions) {
+    const decision = contradictionConfirmations[item.id];
+    if (decision === "resolved") {
+      score = Math.max(score, 4);
+      triggerReasons.push(
+        `主訴原紀錄提及「${item.ownerLabel}」（飼主確認目前已無此狀況），因屬高危警戒徵象，系統維持至少黃燈並建議先電聯動物醫院確認`
+      );
+      contradictionRecords.push(
+        `【文字與勾選差異紀錄】飼主原主訴曾寫到「${item.ownerLabel}」，確認時表示目前已無此狀況。`
+      );
+    } else if (decision === "still_present") {
+      hardRedFlag = true;
+      score += 8;
+      triggerReasons.push(`飼主確認主訴提及之高危徵象「${item.ownerLabel}」目前仍然存在，依急診規則維持紅燈`);
+    } else {
+      hardRedFlag = true;
+      score += 8;
+      triggerReasons.push(
+        `主訴文字提及「${item.ownerLabel}」，但檢核選項未勾選或已改選正常；在確認目前是否已無此狀況前，系統維持紅燈急診警戒`
+      );
+    }
+  }
+
+  const ambiguousMentions = [
+    ...detectAmbiguousEmergencyMentions(freeText),
+    ...detectRound3AmberMentions(freeText),
+  ];
+  if (ambiguousMentions.length > 0 && !hardRedFlag) {
+    score = Math.max(score, 4);
+    triggerReasons.push(
+      `主訴提及疑似高危狀況（${ambiguousMentions.join("、")}）但敘述尚不明確，系統保守升級至黃燈並請進一步確認`
+    );
   }
 
   // 4. High-risk patient profile modifiers
   const hasDiabetes = pet.chronicConditions.some((c) => c.includes("糖尿病"));
   const hasHypertension = pet.chronicConditions.some((c) => c.includes("高血壓"));
 
-  if (hasDiabetes && /虛弱|搖晃|昏迷|抽搐|呆滯/.test(combinedText)) {
+  if (hasDiabetes && hasSignal(/虛弱|搖晃|昏迷|抽搐|呆滯/)) {
     hardRedFlag = true;
     score += 8;
     triggerReasons.push("慢性病史修飾因子：既有內分泌照護史合併神經或意識異常，屬優先急診警戒");
   }
-  if (hasHypertension && (allCategories.includes("eye") || /失明|瞳孔異常|抽搐/.test(combinedText))) {
+  if (hasHypertension && (allCategories.includes("eye") || hasSignal(/失明|瞳孔異常|抽搐/))) {
     hardRedFlag = true;
     score += 6;
     triggerReasons.push("慢性病史修飾因子：既有心血管／血壓照護史合併急性眼部或神經異常，須立即檢查");
@@ -949,6 +1345,184 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
   let level: TriageLevel = "green";
   if (hardRedFlag || score >= 8) level = "red";
   else if (score >= 4) level = "amber";
+
+  // 7. Layered Fallback Guidance for unrecognized free text on GREEN (or supplement-note / "other"-category AMBER) base result
+  const fallbackCategories = getRuleAndManualFallbackCategories(pet, freeText, manualCategories);
+  const baseFallbackAnalysis = analyzeLayeredFallback(freeText, fallbackCategories);
+  const fallbackAnalysis = resolveFallbackGuidanceWithAi(
+    baseFallbackAnalysis,
+    aiSuggestedFallbackDomains,
+    aiSuggestedFallbackQuestionIds
+  );
+  const hasSupplementText = extraOtherLines.length > 0;
+  const fallbackEligibleNow =
+    level === "green" ||
+    (level === "amber" && (hasSupplementText || allCategories.includes("other")));
+  const fallbackEligible =
+    !_skipFallback &&
+    fallbackAnalysis.layer !== "none" &&
+    (fallbackEligibleNow || shouldKeepFallbackDespiteAi(input, level, fallbackEligibleNow));
+  const fallbackRecords: string[] = [];
+
+  if (fallbackEligible) {
+    const snippet = fallbackAnalysis.unconfirmedClauses.slice(0, 2).join("；");
+
+    if (fallbackAnalysis.layer === "unrelated") {
+      // Pure punctuation / pure symbols only -> prompt rewrite, explicit non-health warning if still submitted
+      fallbackRecords.push(
+        "【主訴僅含標點或符號提醒】您輸入的內容（「" +
+          snippet +
+          "」）沒有文字描述，本次分級僅依您勾選的項目計算，不代表已確認健康；若毛孩有不適請重新描述症狀或聯絡動物醫院。"
+      );
+    } else if (fallbackAnalysis.layer === "confirm_pet" && fallbackIsAboutPet === "no") {
+      // Owner explicitly confirmed text is NOT about pet
+      fallbackRecords.push(
+        "【飼主確認非毛孩狀況】系統詢問「這是在描述毛孩的狀況嗎？」飼主回答「不是」（原文：「" +
+          snippet +
+          "」），本次分級僅依您勾選的項目計算，不代表已確認健康；若毛孩有不適請重新描述或聯絡動物醫院。"
+      );
+    } else if (fallbackAnalysis.layer === "confirm_pet" && fallbackIsAboutPet !== "yes") {
+      // Unanswered confirm_pet (including UI unanswered, offline fallback, photo+text, LINE direct call) => at least AMBER
+      score = Math.max(score, 4);
+      level = "amber";
+      triggerReasons.push(
+        "分層保底保守升級黃燈：主訴（「" +
+          snippet +
+          "」）系統無法確認是否為毛孩狀況，且飼主尚未回答「這是在描述毛孩的狀況嗎？」，保守升為黃燈並建議確認或聯絡動物醫院"
+      );
+      fallbackRecords.push(
+        "【分層保底引導（待確認是否描述毛孩）】主訴（「" +
+          snippet +
+          "」）尚未確認是否為毛孩狀況，保守維持至少黃燈。"
+      );
+    } else {
+      // Layer 2 (categorized), Layer 3 (vague), or confirm_pet answered "yes"
+      const isCategorized = fallbackAnalysis.layer === "categorized";
+      const activeDomainSet = new Set<FallbackDomainId>(
+        isCategorized
+          ? [...fallbackAnalysis.detectedDomains, ...fallbackSelectedDomains]
+          : fallbackSelectedDomains
+      );
+      const activeDomains = FALLBACK_DOMAIN_SPECS.map((s) => s.id).filter((id) =>
+        activeDomainSet.has(id)
+      );
+      const activeQuestions = getFallbackQuestionsForSelection(
+        activeDomains,
+        isCategorized ? fallbackAnalysis.extraQuestionIds : []
+      );
+      const domainLabels = FALLBACK_DOMAIN_SPECS.filter((s) => activeDomainSet.has(s.id)).map(
+        (s) => s.label
+      );
+
+      const yesLabels = FALLBACK_EMERGENCY_QUESTIONS.filter(
+        (q) => fallbackAnswers[q.id] === "yes"
+      ).map((q) => q.label);
+      const unsureLabels = activeQuestions
+        .filter((q) => fallbackAnswers[q.id] === "unsure")
+        .map((q) => q.label);
+      const unansweredCount = activeQuestions.filter(
+        (q) => !fallbackAnswers[q.id]
+      ).length;
+
+      if (fallbackAnalysis.layer === "confirm_pet") {
+        fallbackRecords.push(
+          "【分層保底引導（確認為毛孩狀況）】飼主確認「" +
+            snippet +
+            "」為毛孩狀況，引導選擇異常方向" +
+            (domainLabels.length > 0 ? "（已選：" + domainLabels.join("、") + "）" : "（尚未選定或選「說不上來」）") +
+            "。"
+        );
+      } else if (fallbackAnalysis.layer === "vague") {
+        fallbackRecords.push(
+          "【分層保底引導（模糊主訴）】主訴描述較模糊（「" +
+            snippet +
+            "」），引導飼主確認異常方向" +
+            (domainLabels.length > 0 ? "（已選：" + domainLabels.join("、") + "）" : "（尚未選定或選「說不上來」）") +
+            "。"
+        );
+      } else {
+        const scopeLabel =
+          domainLabels.length > 0
+            ? domainLabels.join("、")
+            : activeQuestions.map((q) => q.label).join("、");
+        fallbackRecords.push(
+          "【分層保底引導（類別追問）】主訴含系統未完全確認的描述（「" +
+            snippet +
+            "」），針對相關危險徵兆（" +
+            scopeLabel +
+            "）追問 " +
+            activeQuestions.length +
+            " 項。"
+        );
+      }
+
+      if (fallbackAnalysis.aiSuggestedQuestionIds.length > 0) {
+        const questionById = new Map<string, FallbackEmergencyQuestion>();
+        for (const q of FALLBACK_EMERGENCY_QUESTIONS) {
+          questionById.set(q.id, q);
+        }
+        const aiSuggestedLabels = fallbackAnalysis.aiSuggestedQuestionIds
+          .map((id) => questionById.get(id)?.label)
+          .filter((label): label is string => Boolean(label));
+        if (aiSuggestedLabels.length > 0) {
+          fallbackRecords.push(
+            "【AI 建議保底題目】系統依 AI 語意輔助加問：" +
+              aiSuggestedLabels.join("、") +
+              "（僅供飼主確認，AI 不代答且不直接改燈號）。"
+          );
+        }
+      }
+
+      if (yesLabels.length > 0) {
+        hardRedFlag = true;
+        score = Math.max(score + 8, 8);
+        level = "red";
+        triggerReasons.push(
+          "急症保底追問紅燈：飼主確認出現「" + yesLabels.join("、") + "」，依急診規則升為紅燈"
+        );
+        fallbackRecords.push("【急症保底回答】勾選「有」：" + yesLabels.join("、") + "。");
+      } else if (
+        fallbackUnsureDomain ||
+        activeQuestions.length === 0 ||
+        unsureLabels.length > 0 ||
+        unansweredCount > 0
+      ) {
+        score = Math.max(score, 4);
+        level = "amber";
+        const detailParts: string[] = [];
+        if (fallbackUnsureDomain) detailParts.push("飼主選擇「說不上來」");
+        else if (activeQuestions.length === 0) detailParts.push("尚未選擇異常方向");
+        if (unsureLabels.length > 0) detailParts.push("不確定：" + unsureLabels.join("、"));
+        if (unansweredCount > 0) detailParts.push("尚未回答 " + unansweredCount + " 項");
+        triggerReasons.push(
+          "急症保底保守升級黃燈：主訴有系統未完全確認的描述，且相關危險徵兆尚未全數確認為「沒有」（" +
+            detailParts.join("；") +
+            "），建議先聯絡動物醫院確認"
+        );
+        fallbackRecords.push("【急症保底回答】" + detailParts.join("；") + "。");
+      } else {
+        fallbackRecords.push(
+          "【急症保底回答】飼主已確認相關共 " +
+            activeQuestions.length +
+            " 項危險徵兆皆為「沒有」，維持原規則評估結果。"
+        );
+      }
+    }
+  } else if (
+    level !== "red" &&
+    FALLBACK_EMERGENCY_QUESTIONS.some((q) => fallbackAnswers[q.id] === "yes")
+  ) {
+    const yesLabels = FALLBACK_EMERGENCY_QUESTIONS.filter(
+      (q) => fallbackAnswers[q.id] === "yes"
+    ).map((q) => q.label);
+    hardRedFlag = true;
+    score = Math.max(score + 8, 8);
+    level = "red";
+    triggerReasons.push(
+      "急症保底追問紅燈：飼主確認出現「" + yesLabels.join("、") + "」，依急診規則升為紅燈"
+    );
+    fallbackRecords.push("【急症保底回答】勾選「有」：" + yesLabels.join("、") + "。");
+  }
 
   const actionMap: Record<TriageLevel, { title: string; summary: string; reeval: string }> = {
     red: {
@@ -1036,7 +1610,10 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
     createdAt: formattedTime,
     level,
     actionTitle: actionMap[level].title,
-    actionSummary: actionMap[level].summary,
+    actionSummary:
+      fallbackEligible && (fallbackAnalysis.layer === "unrelated" || (fallbackAnalysis.layer === "confirm_pet" && fallbackIsAboutPet === "no")) && level === "green"
+        ? "您輸入的文字看似與毛孩身體狀況無關，本次評估僅依您勾選的項目計算，不代表已確認健康。若毛孩有不適，請返回重新描述症狀或先聯絡動物醫院。"
+        : actionMap[level].summary,
     chiefComplaintTimeline: `${fullComplaint || "未填寫文字描述（依勾選項目檢核）"}${
       durationList.length ? `（持續時間：${durationList.join("、")}）` : ""
     }`,
@@ -1052,6 +1629,8 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
         : []),
       ...specificObservations,
       ...vitalObservations,
+      ...contradictionRecords,
+      ...fallbackRecords,
       ...triggerReasons,
     ],
     multimodalNote: hasMedia ? mediaNote || "飼主已附加現場照片／短片（待診間檢視）" : undefined,
@@ -1082,5 +1661,62 @@ export function evaluateTriageRuleEngine(input: TriageInput): SoapHandover {
       : [],
     syncedToDiary: false,
     suggestedJournalQuery: queryByCat[category] || queryByCat.general,
+  };
+}
+
+export function detectFallbackFollowUpNeed(input: TriageInput): {
+  triggered: boolean;
+  layer: FallbackGuidanceLayer;
+  unconfirmedClauses: string[];
+  detectedDomains: FallbackDomainId[];
+  extraQuestionIds: string[];
+  aiSuggestedQuestionIds: string[];
+} {
+  const extraOtherLines = [
+    (input.otherComplaintNote || "").trim(),
+    ...Object.values(input.otherSectionNotes || {}).map((s) => s.trim()),
+  ].filter(Boolean);
+  const freeText = [input.symptomText || "", ...extraOtherLines].filter(Boolean).join(" ");
+  const allCategories = Array.from(
+    new Set<TriageCategory>([input.category, ...(input.extraCategories || [])])
+  );
+  const fallbackCategories = getRuleAndManualFallbackCategories(
+    input.pet,
+    freeText,
+    input.manualCategories
+  );
+  const baseAnalysis = analyzeLayeredFallback(freeText, fallbackCategories);
+  if (baseAnalysis.layer === "none") {
+    return {
+      triggered: false,
+      layer: "none",
+      unconfirmedClauses: [],
+      detectedDomains: [],
+      extraQuestionIds: [],
+      aiSuggestedQuestionIds: [],
+    };
+  }
+  const analysis = resolveFallbackGuidanceWithAi(
+    baseAnalysis,
+    input.aiSuggestedFallbackDomains,
+    input.aiSuggestedFallbackQuestionIds
+  );
+  const baseEval = evaluateTriageRuleEngine({
+    ...input,
+    includeDemoClinics: false,
+    _skipFallback: true,
+  });
+  const eligibleNow =
+    baseEval.level === "green" ||
+    (baseEval.level === "amber" && (extraOtherLines.length > 0 || allCategories.includes("other")));
+  const eligible =
+    eligibleNow || shouldKeepFallbackDespiteAi(input, baseEval.level, eligibleNow);
+  return {
+    triggered: eligible,
+    layer: eligible ? analysis.layer : "none",
+    unconfirmedClauses: analysis.unconfirmedClauses,
+    detectedDomains: analysis.detectedDomains,
+    extraQuestionIds: analysis.extraQuestionIds,
+    aiSuggestedQuestionIds: eligible ? analysis.aiSuggestedQuestionIds : [],
   };
 }
