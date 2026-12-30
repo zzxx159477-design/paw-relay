@@ -28,8 +28,15 @@ import { Modal } from "@/components/Modal";
 import { NoPetOnboarding } from "@/components/NoPetOnboarding";
 import { QrMark } from "@/components/QrMark";
 import { VoiceButton } from "@/components/VoiceButton";
+import { VoiceFallbackModal } from "@/components/VoiceFallbackModal";
+import {
+  shouldBlockManualTriage,
+  MANUAL_SELECTION_REQUIRED,
+  manualSubmissionText,
+} from "@/lib/voiceFallback";
 import {
   analyzeComplaintWithAi,
+  buildLocalFallbackHandoverSummary,
   extractRuleCriticalPrechecks,
   generateAiHandoverSummary,
   type AiFollowUpAnswer,
@@ -114,6 +121,10 @@ export function TriageView() {
 
   const [selectedCategories, setSelectedCategories] = useState<TriageCategory[]>([]);
   const [manualCategories, setManualCategories] = useState<TriageCategory[]>([]);
+  const [voiceFailure, setVoiceFailure] = useState<string | null>(null);
+  const [voiceManualMode, setVoiceManualMode] = useState(false);
+  const [voiceManualError, setVoiceManualError] = useState("");
+  const voiceRetryRef = useRef<(() => void) | null>(null);
   const [mediaPreview, setMediaPreview] = useState<string | null>(null);
   const [mediaNote, setMediaNote] = useState<string>("");
 
@@ -237,6 +248,9 @@ export function TriageView() {
     const nextId = activePet?.id ?? null;
     if (prevPetIdRef.current && nextId && prevPetIdRef.current !== nextId) {
       handoverRequestIdRef.current = null;
+      setVoiceFailure(null);
+      setVoiceManualMode(false);
+      setVoiceManualError("");
       setStep("input");
       setSymptomText("");
       setSelectedChipIds([]);
@@ -266,6 +280,9 @@ export function TriageView() {
     if (!pendingDemoScenarioId) return;
     const preset = TRIAGE_PRESET_SCENARIOS.find((s) => s.id === pendingDemoScenarioId);
     if (preset) {
+      setVoiceFailure(null);
+      setVoiceManualMode(false);
+      setVoiceManualError("");
       setSymptomText(preset.symptomText);
       setSelectedChipIds([]);
       setOtherComplaintNote("");
@@ -314,6 +331,25 @@ export function TriageView() {
   };
 
   const toggleCategory = (cat: TriageCategory) => {
+    if (voiceManualMode) {
+      const current: TriageCategory[] = (
+        selectedCategories.length > 0 ? selectedCategories : autoCategories
+      ).filter((c) => c !== "general");
+      if (current.includes(cat)) {
+        if (!manualCategories.includes(cat)) {
+          // An automatically detected category becomes an explicit owner choice on first click.
+          setSelectedCategories(current);
+          setManualCategories((prev) => [...prev, cat]);
+          return;
+        }
+        setManualCategories((prev) => prev.filter((c) => c !== cat));
+        setSelectedCategories(current.filter((c) => c !== cat));
+        return;
+      }
+      setSelectedCategories([...current, cat]);
+      setManualCategories((prev) => (prev.includes(cat) ? prev : [...prev, cat]));
+      return;
+    }
     const base = selectedCategories.length > 0 ? selectedCategories : autoCategories;
     if (base.includes(cat)) {
       if (base.length <= 1) return;
@@ -350,7 +386,52 @@ export function TriageView() {
     reader.readAsDataURL(file);
   };
 
+  const handleProceedVoiceManual = () => {
+    if (analyzingAi) return;
+    const combined = [symptomText || "", otherComplaintNote || ""].join(" ").trim();
+    const ruleCritical = combined ? extractRuleCriticalPrechecks(activePet, combined) : null;
+    handoverRequestIdRef.current = null;
+    setSummarizingAi(false);
+    aiExtractionInputsRef.current = null;
+    setAiExtraction(null);
+    setAiFollowUpResponses({});
+    if (ruleCritical && ruleCritical.categories.length > 0) {
+      setSelectedCategories(
+        Array.from(
+          new Set<TriageCategory>([
+            ...autoCategories.filter((c) => c !== "general"),
+            ...(ruleCritical.categories as TriageCategory[]),
+          ])
+        )
+      );
+    } else {
+      setSelectedCategories([]);
+    }
+    setManualCategories([]);
+    setAnswers(ruleCritical ? ruleCritical.precheckedAnswers : {});
+    setOtherSectionNotes({});
+    setContradictionConfirmations({});
+    setFallbackAnswers({});
+    setFallbackSelectedDomains([]);
+    setFallbackUnsureDomain(false);
+    setFallbackShowMoreDomains(false);
+    setFallbackConfirmAllNo(false);
+    setFallbackIsAboutPet(undefined);
+    setVitals({
+      ...EMPTY_VITALS,
+      ...(ruleCritical ? ruleCritical.precheckedVitals : {}),
+    });
+    setVoiceManualMode(true);
+    setVoiceManualError("");
+    setVoiceFailure(null);
+    setShowSystemPicker(true);
+    setStep("questions");
+    window.scrollTo(0, 0);
+  };
+
   const handleProceedManual = () => {
+    setVoiceManualMode(false);
+    setVoiceManualError("");
     const combined = `${symptomText || ""} ${otherComplaintNote || ""}`.trim();
     const ruleCritical = extractRuleCriticalPrechecks(activePet, combined);
     aiExtractionInputsRef.current = null;
@@ -387,6 +468,8 @@ export function TriageView() {
 
   const handleAnalyzeWithAiAndProceed = async () => {
     if (!activePet) return;
+    setVoiceManualMode(false);
+    setVoiceManualError("");
     const submittedPetId = activePet.id;
     const submittedSymptomText = symptomText;
     const submittedOtherNote = otherComplaintNote;
@@ -595,7 +678,9 @@ export function TriageView() {
     const baseResult = evaluateTriageRuleEngine({
       pet: activePet,
       activeMeds,
-      symptomText: symptomText.trim() || otherComplaintNote.trim() || "其他異常主訴",
+      symptomText: voiceManualMode
+        ? manualSubmissionText(symptomText, otherComplaintNote)
+        : symptomText.trim() || otherComplaintNote.trim() || "其他異常主訴",
       otherComplaintNote: otherComplaintNote.trim() || undefined,
       otherSectionNotes,
       category: activeCategories[0] || "general",
@@ -622,6 +707,24 @@ export function TriageView() {
       aiSuggestedFallbackQuestionIds: aiExtraction?.suggestedFallbackQuestionIds,
     });
 
+    // Only an unchecked submission that the rules would rate green must be blocked.
+    if (
+      voiceManualMode &&
+      shouldBlockManualTriage(
+        {
+          answers,
+          visibleQuestionIds: questions.map((q) => q.id),
+          vitals: { ...vitals },
+          fallbackAnswers: fallbackCheck.triggered ? fallbackAnswers : {},
+        },
+        baseResult.level
+      )
+    ) {
+      setVoiceManualError(MANUAL_SELECTION_REQUIRED);
+      return;
+    }
+    setVoiceManualError("");
+
     const enrichedResult: SoapHandover = {
       ...baseResult,
       keyObservations: [
@@ -636,6 +739,22 @@ export function TriageView() {
     setCurrentResult(enrichedResult);
     setStep("result");
     window.scrollTo(0, 0);
+
+    if (voiceManualMode) {
+      const localSummary = buildLocalFallbackHandoverSummary({
+        pet: activePet,
+        handover: enrichedResult,
+        followUpAnswers: [],
+      });
+      setCurrentResult({
+        ...enrichedResult,
+        aiStructuredSummary: localSummary.summary,
+        aiPreVisitReminders: localSummary.preVisitReminders,
+        aiSummarySource: localSummary.source,
+      });
+      setSummarizingAi(false);
+      return;
+    }
 
     // Step 2: Generate AI structured 30-second handover summary without EVER modifying rule-locked level
     setSummarizingAi(true);
@@ -724,6 +843,9 @@ export function TriageView() {
   };
 
   const resetFlow = () => {
+    setVoiceFailure(null);
+    setVoiceManualMode(false);
+    setVoiceManualError("");
     setStep("input");
     setSymptomText("");
     setSelectedChipIds([]);
@@ -946,6 +1068,8 @@ export function TriageView() {
               <div className="flex flex-wrap items-center gap-2">
                 <VoiceButton
                   inputRef={symptomRef}
+                  onFailure={(message) => setVoiceFailure(message)}
+                  retryRef={voiceRetryRef}
                   onText={(heard) => {
                     setSymptomText((prev) => (prev.trim() ? `${prev.trim()} ${heard}` : heard));
                     aiExtractionInputsRef.current = null;
@@ -1068,12 +1192,22 @@ export function TriageView() {
           <section className="rounded-2xl bg-white border border-slate-200/80 px-4 py-3.5 shadow-hairline space-y-2.5">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-semibold text-slate-900 leading-relaxed">
-                  {symptomText || otherComplaintNote}
-                </p>
+                {(symptomText || otherComplaintNote || !voiceManualMode) && (
+                  <p className="text-xs font-semibold text-slate-900 leading-relaxed">
+                    {symptomText || otherComplaintNote}
+                  </p>
+                )}
+                {voiceManualMode && (
+                  <div data-testid="voice-manual-intro">
+                    <p className="text-sm font-semibold text-slate-900">純手動紀錄</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      選擇類別並勾選症狀，系統依規則計算燈號，不使用 AI。
+                    </p>
+                  </div>
+                )}
                 <div className="mt-1 flex flex-wrap items-center gap-1.5">
                   <span className="text-[11px] text-slate-400">檢核系統：</span>
-                  {activeCategories.map((c) => (
+                  {activeCategories.filter((c) => !(voiceManualMode && c === "general")).map((c) => (
                     <span
                       key={c}
                       className="rounded-md bg-brand-50 border border-brand-200 px-2 py-0.5 text-[10px] font-semibold text-brand-800"
@@ -1930,7 +2064,12 @@ export function TriageView() {
             })()}
 
           {/* Sticky Action Bar for Easy 1-Tap Submit */}
-          <div className="sticky bottom-20 md:bottom-4 z-30 rounded-2xl border border-slate-200/90 bg-white/95 backdrop-blur-md p-3 shadow-elevated flex items-center justify-between gap-2">
+          <div className={`sticky bottom-20 md:bottom-4 z-30 rounded-2xl border border-slate-200/90 bg-white/95 backdrop-blur-md p-3 shadow-elevated flex ${voiceManualMode ? "flex-wrap" : ""} items-center justify-between gap-2`}>
+            {voiceManualMode && voiceManualError && (
+              <p role="alert" data-testid="voice-manual-error" className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-900">
+                {voiceManualError}
+              </p>
+            )}
             <button
               type="button"
               onClick={() => setStep("input")}
@@ -2238,6 +2377,18 @@ export function TriageView() {
           </Modal>
         </div>
       )}
+      <VoiceFallbackModal
+        open={voiceFailure !== null}
+        message={voiceFailure || ""}
+        isDemoActive={isDemoActive}
+        manualDisabled={analyzingAi}
+        onClose={() => setVoiceFailure(null)}
+        onManual={handleProceedVoiceManual}
+        onRetry={() => {
+          setVoiceFailure(null);
+          voiceRetryRef.current?.();
+        }}
+      />
     </div>
   );
 }

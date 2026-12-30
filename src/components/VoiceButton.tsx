@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Mic } from "lucide-react";
 import {
   configureRecognition,
@@ -16,10 +16,15 @@ export function VoiceButton({
   onText,
   inputRef,
   compact = false,
+  onFailure,
+  retryRef,
 }: {
   onText: (text: string) => void;
   inputRef?: React.RefObject<HTMLTextAreaElement | HTMLInputElement | null>;
   compact?: boolean;
+  /** Optional fallback used only by the emergency triage screen. */
+  onFailure?: (message: string) => void;
+  retryRef?: React.MutableRefObject<(() => void) | null>;
 }) {
   const [listening, setListening] = useState(false);
   const [interim, setInterim] = useState("");
@@ -35,8 +40,15 @@ export function VoiceButton({
     const message = speechErrorMessage(code);
     setListening(false);
     setInterim("");
-    if (!message) return;
+    if (!message) {
+      if (onFailure) onFailure("語音輸入已中斷，沒有辨識到內容。");
+      return;
+    }
     setNotice(message);
+    if (onFailure) {
+      onFailure(message);
+      return;
+    }
     focusField();
   }
 
@@ -47,6 +59,10 @@ export function VoiceButton({
         engineRef.current.stop();
       } catch {
         setListening(false);
+        if (onFailure) {
+          const engine = engineRef.current;
+          engine.onend?.();
+        }
       }
       return;
     }
@@ -62,11 +78,46 @@ export function VoiceButton({
       fail("unsupported");
       return;
     }
-    const engine = new Ctor();
+    let engine: SpeechEngine;
+    if (onFailure) {
+      try {
+        engine = new Ctor();
+      } catch {
+        fail("start-failed");
+        return;
+      }
+      stoppingRef.current = false;
+      // Detach any previous opt-in session so late events cannot reopen the panel.
+      if (engineRef.current) {
+        engineRef.current.onresult = null;
+        engineRef.current.onerror = null;
+        engineRef.current.onend = null;
+      }
+    } else {
+      engine = new Ctor();
+    }
     configureRecognition(engine);
+
+    let heardAny = false;
+    let reported = false;
+    let pendingInterim = "";
+    const report = (code: string) => {
+      if (!onFailure) {
+        fail(code);
+        return;
+      }
+      if (reported) return;
+      reported = true;
+      fail(code);
+    };
+
     engine.onresult = (event) => {
       const heard = transcriptsFrom(event);
       setInterim(heard.interim);
+      if (onFailure) {
+        pendingInterim = heard.interim;
+        if (heard.interim || heard.finalText) heardAny = true;
+      }
       if (heard.finalText) {
         onText(heard.finalText);
         setInterim("");
@@ -76,18 +127,57 @@ export function VoiceButton({
       if (stoppingRef.current && event.error === "aborted") {
         stoppingRef.current = false;
         setListening(false);
+        if (onFailure) {
+          if (heardAny) {
+            if (pendingInterim) {
+              onText(pendingInterim);
+              pendingInterim = "";
+            }
+          } else {
+            report("aborted");
+          }
+          setInterim("");
+          reported = true;
+        }
         return;
       }
-      fail(event.error || "start-failed");
+      report(event.error || "start-failed");
     };
     engine.onend = () => {
       stoppingRef.current = false;
       setListening(false);
       setInterim("");
+      if (onFailure && !reported) {
+        if (!heardAny) {
+          reported = true;
+          const message = speechErrorMessage("no-speech");
+          setNotice(message);
+          onFailure(message);
+        } else if (pendingInterim) {
+          onText(pendingInterim);
+          pendingInterim = "";
+        }
+      }
     };
-    const started = startRecognition(engine);
+    const started = onFailure
+      ? (() => {
+          engineRef.current = engine;
+          return startRecognition(engine);
+        })()
+      : startRecognition(engine);
     if (!started.ok) {
       setNotice(started.message);
+      if (onFailure) {
+        setListening(false);
+        if (!reported) {
+          reported = true;
+          engine.onresult = null;
+          engine.onerror = null;
+          engine.onend = null;
+          onFailure(started.message);
+        }
+        return;
+      }
       focusField();
       return;
     }
@@ -95,6 +185,16 @@ export function VoiceButton({
     setNotice("");
     setListening(true);
   }
+
+  const toggleRef = useRef(toggle);
+  toggleRef.current = toggle;
+  useEffect(() => {
+    if (!retryRef) return;
+    retryRef.current = () => toggleRef.current();
+    return () => {
+      retryRef.current = null;
+    };
+  }, [retryRef]);
 
   return (
     <div className="inline-flex flex-col gap-1">
